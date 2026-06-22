@@ -1381,6 +1381,7 @@ class TestWebServerEndpoints:
                 "scope": "main",
                 "provider": "nous",
                 "model": "openai/gpt-5.5-pro",
+                "confirm_self_write": True,
             },
         )
 
@@ -1397,6 +1398,7 @@ class TestWebServerEndpoints:
                 "provider": "nous",
                 "model": "openai/gpt-5.5-pro",
                 "confirm_expensive_model": True,
+                "confirm_self_write": True,
             },
         )
 
@@ -1417,6 +1419,7 @@ class TestWebServerEndpoints:
                 "scope": "main",
                 "provider": "anthropic",
                 "model": "anthropic/claude-opus-4.6",
+                "confirm_self_write": True,
             },
         )
         assert resp.status_code == 200
@@ -1450,6 +1453,7 @@ class TestWebServerEndpoints:
                 "scope": "main",
                 "provider": "moonshotai",  # vendor prefix, not a provider
                 "model": "moonshotai/kimi-k2.6",
+                "confirm_self_write": True,
             },
         )
         assert resp.status_code == 200
@@ -1470,6 +1474,7 @@ class TestWebServerEndpoints:
                 "scope": "main",
                 "provider": "openrouter",
                 "model": "anthropic/claude-sonnet-4.6",
+                "confirm_self_write": True,
             },
         )
         assert resp.status_code == 200
@@ -1477,6 +1482,174 @@ class TestWebServerEndpoints:
         assert data["ok"] is True
         assert data["provider"] == "openrouter"
         assert data["model"] == "anthropic/claude-sonnet-4.6"
+
+    def test_model_set_requires_self_write_confirmation(self, monkeypatch):
+        """POST /api/model/set without a profile must require explicit user
+        confirmation because it mutates the dashboard/gateway's own profile."""
+        monkeypatch.setattr(
+            "hermes_cli.model_cost_guard.expensive_model_warning",
+            lambda *_args, **_kwargs: None,
+        )
+
+        resp = self.client.post(
+            "/api/model/set",
+            json={
+                "scope": "main",
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.6",
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert data["confirm_required"] is True
+        assert data["confirm_self_write"] is True
+        assert "active profile" in data["confirm_message"].lower()
+
+        # Without confirmation the config should not have been written.
+        from hermes_cli.config import load_config
+        cfg = load_config()
+        model_cfg = cfg.get("model", {})
+        assert not (isinstance(model_cfg, dict) and model_cfg.get("provider") == "openrouter")
+
+        confirmed = self.client.post(
+            "/api/model/set",
+            json={
+                "scope": "main",
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.6",
+                "confirm_self_write": True,
+            },
+        )
+        assert confirmed.status_code == 200
+        assert confirmed.json()["ok"] is True
+
+        cfg = load_config()
+        assert cfg["model"]["provider"] == "openrouter"
+
+    def test_model_set_cross_profile_skips_self_write_confirmation(self, monkeypatch, tmp_path):
+        """POST /api/model/set targeting another named profile is not a
+        self-write, so it should proceed without confirm_self_write."""
+        monkeypatch.setattr(
+            "hermes_cli.model_cost_guard.expensive_model_warning",
+            lambda *_args, **_kwargs: None,
+        )
+
+        from hermes_cli import profiles as profiles_mod
+        other_dir = tmp_path / "profiles" / "other"
+        other_dir.mkdir(parents=True)
+        # Create a minimal valid profile directory
+        (other_dir / ".hermes").mkdir(parents=True)
+        # Make the profile resolvable by mocking discovery
+        original_get = profiles_mod.get_profile_dir
+        def _fake_get_profile_dir(name):
+            if name == "other":
+                return other_dir
+            return original_get(name)
+        monkeypatch.setattr(profiles_mod, "get_profile_dir", _fake_get_profile_dir)
+
+        resp = self.client.post(
+            "/api/model/set",
+            json={
+                "scope": "main",
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.6",
+                "profile": "other",
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+
+    def test_model_set_current_profile_is_treated_as_self_write(self, monkeypatch):
+        """``profile: current`` (and ``default``) are aliases for the active
+        dashboard profile and therefore require confirmation."""
+        monkeypatch.setattr(
+            "hermes_cli.model_cost_guard.expensive_model_warning",
+            lambda *_args, **_kwargs: None,
+        )
+
+        resp = self.client.post(
+            "/api/model/set",
+            json={
+                "scope": "main",
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.6",
+                "profile": "current",
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert data["confirm_self_write"] is True
+
+        resp_default = self.client.post(
+            "/api/model/set",
+            json={
+                "scope": "main",
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.6",
+                "profile": "default",
+            },
+        )
+        assert resp_default.status_code == 200
+        data_default = resp_default.json()
+        assert data_default["ok"] is False
+        assert data_default["confirm_self_write"] is True
+
+    def test_model_set_self_write_confirmation_overrides_expensive_warning(self, monkeypatch):
+        """The self-write gate runs before the expensive-model warning, so a
+        self-write for an expensive model first demands profile confirmation."""
+        monkeypatch.setattr(
+            "hermes_cli.model_cost_guard.expensive_model_warning",
+            lambda *_args, **_kwargs: SimpleNamespace(message="EXPENSIVE MODEL WARNING"),
+        )
+
+        resp = self.client.post(
+            "/api/model/set",
+            json={
+                "scope": "main",
+                "provider": "nous",
+                "model": "openai/gpt-5.5-pro",
+                # The test is that the self-write gate runs *before* the
+                # expensive-model gate, so we do NOT confirm the expensive model.
+                # The first response must therefore be the self-write prompt,
+                # not the expensive-model warning.
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert data["confirm_self_write"] is True
+        assert "confirm_expensive_model" not in data
+
+    def test_update_profile_model_requires_confirmation_for_active_profile(self, monkeypatch):
+        """PUT /api/profiles/{name}/model requires confirmation when ``name``
+        is an alias for the active profile (``default`` or ``current``)."""
+        monkeypatch.setattr(
+            "hermes_cli.model_cost_guard.expensive_model_warning",
+            lambda *_args, **_kwargs: None,
+        )
+
+        resp = self.client.put(
+            "/api/profiles/default/model",
+            json={"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert data["confirm_self_write"] is True
+
+        confirmed = self.client.put(
+            "/api/profiles/default/model",
+            json={
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.6",
+                "confirm_self_write": True,
+            },
+        )
+        assert confirmed.status_code == 200
+        assert confirmed.json()["ok"] is True
 
     def test_ops_import_passes_force_flag(self, tmp_path, monkeypatch):
         """force=True must append --force so the spawned non-interactive
@@ -2241,7 +2414,7 @@ class TestWebServerEndpoints:
 
         resp = self.client.post(
             "/api/model/set",
-            json={"scope": "main", "provider": "nous", "model": "hermes-4"},
+            json={"scope": "main", "provider": "nous", "model": "hermes-4", "confirm_self_write": True},
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -2261,7 +2434,7 @@ class TestWebServerEndpoints:
 
         resp = self.client.post(
             "/api/model/set",
-            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8"},
+            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8", "confirm_self_write": True},
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -2393,6 +2566,7 @@ class TestWebServerEndpoints:
                 "provider": "custom",
                 "model": "llama-3.1-8b",
                 "base_url": "http://127.0.0.1:8000/v1",
+                "confirm_self_write": True,
             },
         )
         assert resp.status_code == 200
@@ -2423,6 +2597,7 @@ class TestWebServerEndpoints:
                 "model": "gpt-oss-120b",
                 "base_url": "https://text.example.com/v1",
                 "api_key": "sk-secret",
+                "confirm_self_write": True,
             },
         )
         assert resp.status_code == 200
@@ -2461,7 +2636,7 @@ class TestWebServerEndpoints:
 
         resp = self.client.post(
             "/api/model/set",
-            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8"},
+            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8", "confirm_self_write": True},
         )
         assert resp.status_code == 200
         assert resp.json()["base_url"] == ""
@@ -2484,7 +2659,7 @@ class TestWebServerEndpoints:
         # Desktop model picker sends provider+model only (no base_url).
         resp = self.client.post(
             "/api/model/set",
-            json={"scope": "main", "provider": "xiaomi", "model": "mimo-v2.5"},
+            json={"scope": "main", "provider": "xiaomi", "model": "mimo-v2.5", "confirm_self_write": True},
         )
         assert resp.status_code == 200
         assert resp.json()["base_url"] == "https://token-plan-ams.xiaomimimo.com/v1"
@@ -2514,7 +2689,7 @@ class TestWebServerEndpoints:
 
         resp = self.client.post(
             "/api/model/set",
-            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8"},
+            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8", "confirm_self_write": True},
         )
         assert resp.status_code == 200
         stale = resp.json()["stale_aux"]
@@ -2541,7 +2716,7 @@ class TestWebServerEndpoints:
 
         resp = self.client.post(
             "/api/model/set",
-            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8"},
+            json={"scope": "main", "provider": "openrouter", "model": "anthropic/claude-opus-4.8", "confirm_self_write": True},
         )
         assert resp.status_code == 200
         assert resp.json()["stale_aux"] == []
@@ -2561,7 +2736,7 @@ class TestWebServerEndpoints:
 
         resp = self.client.post(
             "/api/model/set",
-            json={"scope": "main", "provider": "nous", "model": "hermes-4"},
+            json={"scope": "main", "provider": "nous", "model": "hermes-4", "confirm_self_write": True},
         )
         assert resp.status_code == 200
         data = resp.json()

@@ -819,6 +819,12 @@ class ModelAssignment(BaseModel):
     # custom/local providers.
     api_key: str = ""
     confirm_expensive_model: bool = False
+    # Explicit user confirmation for writes that mutate the gateway's own
+    # configuration (``profile`` targeting the dashboard process's active
+    # profile, or no profile in a single-profile dashboard). Without this flag
+    # the request is rejected with a structured approval prompt so the UI can
+    # surface a deliberate confirmation step and prevent accidental self-writes.
+    confirm_self_write: bool = False
     profile: Optional[str] = None
 
 
@@ -3762,6 +3768,12 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
     Writes to ``~/.hermes/config.yaml`` — applies to **new** sessions only.
     The currently running chat PTY (if any) is not affected; use the
     ``/model`` slash command inside a chat to hot-swap that specific session.
+
+    Self-write guard: when the request targets the dashboard process's own
+    active profile, it now requires ``confirm_self_write=True``. The UI must
+    show an explicit confirmation before mutating the profile the gateway
+    itself is running under, preventing accidental model swaps that would
+    affect the agent's own runtime.
     """
     scope = (body.scope or "").strip().lower()
     provider = (body.provider or "").strip()
@@ -3769,9 +3781,24 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
     task = (body.task or "").strip().lower()
     base_url = (body.base_url or "").strip()
     api_key = (body.api_key or "").strip()
+    requested_profile = (body.profile or profile or "").strip()
 
     if scope not in {"main", "auxiliary"}:
         raise HTTPException(status_code=400, detail="scope must be 'main' or 'auxiliary'")
+
+    # Self-write approval gate: if the assignment targets the dashboard's own
+    # active Hermes profile, demand an explicit confirmation. Writing to a
+    # *different* profile is always safe — it only affects future sessions of
+    # that profile, not the currently running gateway/dashboard.
+    if not _model_assignment_targets_other_profile(requested_profile):
+        if not body.confirm_self_write:
+            return _self_write_approval_response(
+                scope=scope,
+                provider=provider,
+                model=model,
+                task=task,
+                profile=requested_profile,
+            )
 
     try:
         # Expensive-model warning runs BEFORE the profile scope is entered:
@@ -3977,15 +4004,62 @@ def _apply_model_assignment_sync(
     }
 
 
+def _model_assignment_targets_other_profile(requested_profile: str) -> bool:
+    """Return True when a model assignment targets a profile other than the
+    dashboard process's own active Hermes profile.
+
+    The dashboard can safely manage any named profile (``?profile=foo`` or
+    ``body.profile=foo``) because those writes only affect that profile's future
+    sessions. When no profile is specified, the write lands in the dashboard's
+    own ``HERMES_HOME`` — i.e. the profile the gateway is currently using —
+    which is a self-write and therefore requires explicit user confirmation.
+
+    A non-empty request profile is treated as "other" even if it happens to
+    name the same directory; the caller explicitly scoped the write, which is
+    the safest signal we have without stat-comparing paths.
+    """
+    if not requested_profile:
+        return False
+    normalized = requested_profile.strip().lower()
+    if normalized in {"current", "default"}:
+        return False
+    return True
+
+
+def _self_write_approval_response(
+    *,
+    scope: str,
+    provider: str,
+    model: str,
+    task: str,
+    profile: str,
+) -> dict:
+    """Return a structured prompt requiring UI confirmation for self-writes.
+
+    Mirrors the expensive-model confirmation shape: ``ok: False`` +
+    ``confirm_required: True`` + a human-readable message. The UI can reuse
+    the same confirmation flow; ``confirm_self_write=True`` must be sent on
+    the follow-up request.
+    """
+    message = (
+        "This action will change the model for the active profile this "
+        "dashboard/gateway is running under. Confirm to continue."
+    )
+    return {
+        "ok": False,
+        "scope": scope,
+        "provider": provider,
+        "model": model,
+        "task": task,
+        "profile": profile,
+        "confirm_required": True,
+        "confirm_self_write": True,
+        "confirm_message": message,
+    }
 
 
 def _denormalize_config_from_web(config: Dict[str, Any]) -> Dict[str, Any]:
     """Reverse _normalize_config_for_web before saving.
-
-    Reconstructs ``model`` as a dict by reading the current on-disk config
-    to recover model subkeys (provider, base_url, api_mode, etc.) that were
-    stripped from the GET response.  The frontend only sees model as a flat
-    string; the rest is preserved transparently.
 
     Also handles ``model_context_length`` — writes it back into the model dict
     as ``context_length``.  A value of 0 or absent means "auto-detect" (omitted
@@ -9570,6 +9644,10 @@ class ProfileDescriptionUpdate(BaseModel):
 class ProfileModelUpdate(BaseModel):
     provider: str
     model: str
+    # When updating a profile other than the dashboard's own active profile,
+    # no extra confirmation is required. Updating the active profile is a
+    # self-write and follows the same confirmation flow as POST /api/model/set.
+    confirm_self_write: bool = False
 
 
 class ProfileDescribeAuto(BaseModel):
@@ -10101,6 +10179,22 @@ async def update_profile_model_endpoint(name: str, body: ProfileModelUpdate):
     model = (body.model or "").strip()
     if not provider or not model:
         raise HTTPException(status_code=400, detail="provider and model are required")
+
+    # Self-write guard: this endpoint always writes to a *specific* named
+    # profile directory, so it only becomes a self-write when ``name`` refers
+    # to the dashboard's own active profile. We approximate that by treating
+    # ``default`` and ``current`` as self. All other named profiles are
+    # cross-profile writes and do not require confirmation.
+    if name.strip().lower() in {"", "current", "default"}:
+        if not body.confirm_self_write:
+            return _self_write_approval_response(
+                scope="main",
+                provider=provider,
+                model=model,
+                task="",
+                profile=name,
+            )
+
     try:
         _write_profile_model(profile_dir, provider, model)
     except Exception as e:
