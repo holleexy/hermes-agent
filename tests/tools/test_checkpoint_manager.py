@@ -14,6 +14,7 @@ from tools.checkpoint_manager import (
     _shadow_repo_path,
     _init_shadow_repo,
     _init_store,
+    _repair_bare_repo_dirs,
     _run_git,
     _git_env,
     _dir_file_count,
@@ -1049,3 +1050,40 @@ class TestClearFunctions:
         result = clear_all()
         assert result["deleted"] is False
         assert result["bytes_freed"] == 0
+
+
+class TestRepairBareRepoDirs:
+    """_repair_bare_repo_dirs must recreate dirs that git gc strips."""
+
+    def test_creates_missing_objects_pack(self, tmp_path):
+        """objects/pack/ is recreated after git gc removes it.
+
+        Regression: 2026-06-27 incident where git gc --prune=now removed
+        the empty objects/pack/ dir, then all subsequent git operations
+        failed with rc=128 'fatal: not a git repository'.
+        """
+        store = tmp_path / "store"
+        # Simulate a bare repo after git gc stripped empty dirs.
+        for d in ("refs/heads", "branches", "objects/info", "info"):
+            (store / d).mkdir(parents=True, exist_ok=True)
+        (store / "HEAD").write_text("ref: refs/heads/master\n")
+        (store / "config").write_text("[core]\n\tbare = true\n")
+        # objects/pack deliberately absent.
+        assert not (store / "objects" / "pack").exists()
+
+        _repair_bare_repo_dirs(store)
+
+        assert (store / "objects" / "pack").is_dir()
+        assert (store / "refs" / "heads").is_dir()
+        assert (store / "branches").is_dir()
+
+    def test_idempotent_when_dirs_exist(self, tmp_path):
+        """Calling repair when all dirs already exist is a no-op."""
+        store = tmp_path / "store"
+        for d in ("refs/heads", "branches", "objects/pack", "objects/info"):
+            (store / d).mkdir(parents=True, exist_ok=True)
+
+        _repair_bare_repo_dirs(store)  # must not raise
+
+        assert (store / "objects" / "pack").is_dir()
+        assert (store / "refs" / "heads").is_dir()

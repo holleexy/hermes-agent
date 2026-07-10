@@ -1229,6 +1229,74 @@ class HonchoSessionManager:
             logger.error("Failed to delete conclusion %s: %s", conclusion_id, e)
             return False
 
+    def list_conclusions(self, session_key: str, peer: str = "user") -> list[dict]:
+        """List all conclusions Honcho has about a peer.
+
+        Returns raw conclusion objects with id and content for auditing
+        what Honcho has learned over time.
+        """
+        session = self._cache.get(session_key)
+        if not session:
+            return []
+        try:
+            target_peer_id = self._resolve_peer_id(session, peer)
+            if self._ai_observe_others and target_peer_id != session.assistant_peer_id:
+                observer = self._get_or_create_peer(session.assistant_peer_id)
+            else:
+                observer = self._get_or_create_peer(target_peer_id)
+            scope = observer.conclusions_of(target_peer_id)
+            items = scope.list()
+            return [{"id": getattr(c, "id", ""), "content": getattr(c, "content", str(c))} for c in (items or [])]
+        except Exception as e:
+            logger.debug("list_conclusions failed: %s", e)
+            return []
+
+    def search_conclusions(self, session_key: str, query: str, peer: str = "user") -> list[dict]:
+        """Semantic search over Honcho conclusions about a peer.
+
+        Returns conclusions ranked by relevance to the query.
+        """
+        session = self._cache.get(session_key)
+        if not session:
+            return []
+        try:
+            target_peer_id = self._resolve_peer_id(session, peer)
+            if self._ai_observe_others and target_peer_id != session.assistant_peer_id:
+                observer = self._get_or_create_peer(session.assistant_peer_id)
+            else:
+                observer = self._get_or_create_peer(target_peer_id)
+            scope = observer.conclusions_of(target_peer_id)
+            items = scope.query(query)
+            return [{"id": getattr(c, "id", ""), "content": getattr(c, "content", str(c))} for c in (items or [])]
+        except Exception as e:
+            logger.debug("search_conclusions failed: %s", e)
+            return []
+
+    def workspace_search(self, query: str, max_tokens: int = 800) -> str:
+        """Semantic search across ALL peers and sessions in the workspace.
+
+        Unlike search_context() which is peer-scoped, this searches
+        everything Honcho knows across all conversations.
+
+        Returns:
+            Relevant excerpts as a string, or empty string if none found.
+        """
+        try:
+            results = self.honcho.search(query)
+            if not results:
+                return ""
+            parts = []
+            budget = max_tokens * 4  # rough char estimate
+            for item in results:
+                content = getattr(item, "content", str(item))
+                parts.append(content)
+                if sum(len(p) for p in parts) > budget:
+                    break
+            return "\n\n".join(parts)
+        except Exception as e:
+            logger.debug("workspace_search failed: %s", e)
+            return ""
+
     def set_peer_card(self, session_key: str, card: list[str], peer: str = "user") -> list[str] | None:
         """Update a peer's card.
 

@@ -175,8 +175,9 @@ def _connect(board: Optional[str] = None):
     → ``default``). Per-tool ``board`` lets a Telegram-side agent override
     the env-pinned active board without restarting Hermes.
     """
-    from hermes_cli import kanban_db as kb
-    return kb, kb.connect(board=board)
+    from hermes_cli import kanban_storage as kanban_storage
+    storage = kanban_storage.get_storage()
+    return storage, storage.connect(board=board)
 
 
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
@@ -866,7 +867,7 @@ def _handle_create(args: dict, **kw) -> str:
     project_id = args.get("project") or args.get("project_id")
     _inherit_workspace = workspace_kind is None and workspace_path is None
     if workspace_kind is None:
-        workspace_kind = "scratch"
+        workspace_kind = "worktree"
     triage, bool_error = _parse_bool_arg(args, "triage")
     if bool_error:
         return tool_error(bool_error)
@@ -1032,9 +1033,12 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
             or os.environ.get("HERMES_PROFILE")
         )
 
-        # Lazy-import to keep the module-level dependency light
-        from hermes_cli import kanban_db as _kb
-        _kb.add_notify_sub(
+        # Lazy-import to keep the module-level dependency light. The notify
+        # subscription helper is not part of the KanbanStorage Protocol, so we
+        # reach through the storage object for it.
+        from hermes_cli import kanban_storage as _ks
+        _storage = _ks.get_storage()
+        _storage.add_notify_sub(
             conn, task_id=task_id,
             platform=platform, chat_id=chat_id,
             thread_id=thread_id, user_id=user_id,

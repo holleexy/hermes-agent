@@ -219,7 +219,15 @@ def test_create_task_no_parents_is_ready(kanban_home):
     assert t is not None
     assert t.status == "ready"
     assert t.assignee == "alice"
-    assert t.workspace_kind == "scratch"
+    assert t.workspace_kind == "worktree"
+
+
+def test_create_task_default_workspace_kind_is_worktree(kanban_home):
+    """Phase 2: default workspace_kind must be worktree for data safety."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="default worktree")
+        t = kb.get_task(conn, tid)
+    assert t.workspace_kind == "worktree"
 
 
 def test_create_task_with_parent_is_todo_until_parent_done(kanban_home):
@@ -268,6 +276,42 @@ def test_branch_name_requires_worktree_workspace(kanban_home):
             workspace_kind="scratch",
             branch_name="wt/bad",
         )
+
+
+def test_run_push_relay_for_task_pushes_branch_to_origin(kanban_home, tmp_path):
+    """Phase 2: dispatcher push relay pushes a completed worktree's branch."""
+    origin = tmp_path / "origin.git"
+    worktree = tmp_path / "workspaces" / "t-push-relay"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(origin), str(worktree)], check=True, capture_output=True)
+    (worktree / "file.txt").write_text("work")
+    subprocess.run(["git", "-C", str(worktree), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(worktree), "-c", "user.email=test@test.com", "-c", "user.name=Test", "commit", "-m", "work"],
+        check=True, capture_output=True,
+    )
+    branch = "feat/push-relay-test"
+    subprocess.run(["git", "-C", str(worktree), "checkout", "-b", branch], check=True, capture_output=True)
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="push relay test",
+            workspace_kind="worktree",
+            workspace_path=str(worktree),
+            branch_name=branch,
+        )
+        kb.complete_task(conn, tid, result="done")
+        result = kb.run_push_relay_for_task(conn, tid)
+        events = kb.list_events(conn, tid)
+
+    assert result["status"] == "pushed"
+    assert result["returncode"] == 0
+    assert any(e.kind == "push_relay_attempt" for e in events)
+    remote_branches = subprocess.run(
+        ["git", "-C", str(origin), "branch", "-a"], capture_output=True, text=True, check=True
+    ).stdout
+    assert branch in remote_branches
 
 
 # ---------------------------------------------------------------------------

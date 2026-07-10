@@ -928,6 +928,37 @@ def _format_connect_error(exc: BaseException) -> str:
     return _sanitize_error("; ".join(deduped[:3]))
 
 
+def _extract_missing_executable(exc: BaseException) -> Optional[str]:
+    """Return the missing executable path if *exc* is a FileNotFoundError chain.
+
+    Mirrors `_find_missing` inside ``_format_connect_error`` but exposed at
+    module scope so the run-loop can short-circuit retries when the command
+    is structurally absent (host-only path inside a container, uninstalled
+    binary, etc.). See AGENTS.md "Fail-soft external CLI" principle.
+    """
+
+    nested = getattr(exc, "exceptions", None)
+    if nested:
+        for child in nested:
+            found = _extract_missing_executable(child)
+            if found:
+                return found
+        return None
+    if isinstance(exc, FileNotFoundError):
+        if getattr(exc, "filename", None):
+            return str(exc.filename)
+        match = re.search(r"No such file or directory: '([^']+)'", str(exc))
+        if match:
+            return match.group(1)
+    for attr in ("__cause__", "__context__"):
+        inner = getattr(exc, attr, None)
+        if isinstance(inner, BaseException):
+            found = _extract_missing_executable(inner)
+            if found:
+                return found
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Sampling -- server-initiated LLM requests (MCP sampling/createMessage)
 # ---------------------------------------------------------------------------
@@ -1859,7 +1890,17 @@ class MCPServerTask:
                 )
 
         # Fallback probe for servers without ping support.
-        await asyncio.wait_for(self.session.list_tools(), timeout=30.0)
+        try:
+            await asyncio.wait_for(self.session.list_tools(), timeout=30.0)
+        except asyncio.TimeoutError:
+            # list_tools timed out — skip this keepalive cycle instead
+            # of triggering a reconnect (which would reset the ping
+            # latch and restart the ping→-32601→reconnect loop).
+            logger.debug(
+                "MCP server '%s': list_tools keepalive timed out, skipping",
+                self.name,
+            )
+            return
 
     async def _wait_for_lifecycle_event(self) -> str:
         """Block until either _shutdown_event or _reconnect_event fires.
@@ -2764,6 +2805,20 @@ class MCPServerTask:
                             "MCP server '%s' failed initial OAuth authentication, "
                             "not retrying automatically: %s",
                             self.name, exc,
+                        )
+                        self._error = exc
+                        self._ready.set()
+                        return
+
+                    missing_exec = _extract_missing_executable(exc)
+                    if missing_exec:
+                        # Structural failure (binary absent in this runtime).
+                        # Retrying never helps — skip at INFO to avoid the
+                        # warning-burst escalation chain in OpenSRE / monit.
+                        logger.info(
+                            "MCP server '%s' skipped: missing executable '%s' "
+                            "(host-only command not available in this runtime)",
+                            self.name, missing_exec,
                         )
                         self._error = exc
                         self._ready.set()

@@ -3327,6 +3327,30 @@ class AIAgent:
             except Exception:
                 pass
 
+        # Entire CLI stop hook (ponytail: thin adapter, non-blocking)
+        # Writes messages to temp JSONL so Entire can capture session content.
+        try:
+            import subprocess, json as _json, tempfile
+            _transcript_path = "/dev/null"
+            if messages:
+                _fd, _transcript_path = tempfile.mkstemp(
+                    suffix=".jsonl", prefix="entire_transcript_")
+                import os as _os
+                with _os.fdopen(_fd, "w") as _f:
+                    for _msg in messages:
+                        _f.write(_json.dumps(_msg, default=str) + "\n")
+            _entire_payload = _json.dumps({
+                "session_id": self.session_id or "",
+                "cwd": os.getenv("TERMINAL_CWD") or os.getcwd(),
+                "transcript_path": _transcript_path,
+            })
+            subprocess.run(
+                ["entire", "hooks", "claude-code", "stop"],
+                input=_entire_payload, capture_output=True, text=True, timeout=5,
+            )
+        except Exception:
+            pass
+
     def commit_memory_session(self, messages: list = None) -> None:
         """Trigger end-of-session extraction without tearing providers down.
         Called when session_id rotates (e.g. /new, context compression);

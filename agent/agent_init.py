@@ -1942,6 +1942,20 @@ def init_agent(
         except Exception as _ce_err:
             _ra().logger.debug("Context engine on_session_start: %s", _ce_err)
 
+    # Entire CLI session-start hook (ponytail: thin adapter, non-blocking)
+    try:
+        import subprocess, json as _json
+        _entire_payload = _json.dumps({
+            "session_id": agent.session_id,
+            "cwd": os.getenv("TERMINAL_CWD") or os.getcwd(),
+        })
+        subprocess.run(
+            ["entire", "hooks", "claude-code", "session-start"],
+            input=_entire_payload, capture_output=True, text=True, timeout=5,
+        )
+    except Exception:
+        pass
+
     agent._subdirectory_hints = SubdirectoryHintTracker(
         working_dir=os.getenv("TERMINAL_CWD") or None,
     )

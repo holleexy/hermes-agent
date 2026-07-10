@@ -282,8 +282,13 @@ def _repair_bare_repo_dirs(store: Path) -> None:
     packed in ``packed-refs``.  Without them, ``git add -A`` returns
     ``fatal: not a git repository`` and all checkpoint operations fail
     silently.
+
+    The same issue affects objects/pack/: git gc removes it when there
+    are no packfiles, and git 2.34.1 then refuses all operations with
+    fatal: not a git repository — even though HEAD and config are
+    intact.  See incident 2026-06-27.
     """
-    for subdir in ("refs/heads", "branches"):
+    for subdir in ("refs/heads", "branches", "objects/pack"):
         path = store / subdir
         if not path.exists():
             try:
@@ -438,6 +443,7 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
     store.mkdir(parents=True, exist_ok=True)
     (store / _INDEXES_DIRNAME).mkdir(exist_ok=True)
     (store / _PROJECTS_DIRNAME).mkdir(exist_ok=True)
+    (store / "objects" / "pack").mkdir(parents=True, exist_ok=True)
 
     # ``git init --bare`` rejects GIT_WORK_TREE, so we can't use _run_git
     # here (which always sets GIT_DIR + GIT_WORK_TREE).  Use a raw

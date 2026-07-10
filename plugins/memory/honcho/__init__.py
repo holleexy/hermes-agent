@@ -181,7 +181,76 @@ CONCLUDE_SCHEMA = {
 }
 
 
-ALL_TOOL_SCHEMAS = [PROFILE_SCHEMA, SEARCH_SCHEMA, REASONING_SCHEMA, CONTEXT_SCHEMA, CONCLUDE_SCHEMA]
+CONCLUDE_LIST_SCHEMA = {
+    "name": "honcho_conclude_list",
+    "description": (
+        "List all conclusions Honcho has stored about a peer. "
+        "Returns id and content of each conclusion. "
+        "Use this to audit what Honcho has learned about a peer over time, "
+        "or to find a conclusion ID before deleting it with honcho_conclude."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "peer": {
+                "type": "string",
+                "description": "Peer to query. Built-in aliases: 'user' (default), 'ai'.",
+            },
+        },
+        "required": [],
+    },
+}
+
+CONCLUDE_SEARCH_SCHEMA = {
+    "name": "honcho_conclude_search",
+    "description": (
+        "Semantic search over Honcho's stored conclusions about a peer. "
+        "Returns conclusions ranked by relevance to the query. "
+        "More focused than honcho_search — searches only conclusions, not raw messages. "
+        "Useful for finding what Honcho has explicitly concluded about a topic."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "What to search for in stored conclusions.",
+            },
+            "peer": {
+                "type": "string",
+                "description": "Peer to search conclusions for. Built-in aliases: 'user' (default), 'ai'.",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+WORKSPACE_SEARCH_SCHEMA = {
+    "name": "honcho_workspace_search",
+    "description": (
+        "Semantic search across ALL peers and ALL sessions in the Honcho workspace. "
+        "Unlike honcho_search (peer-scoped) this searches everything Honcho knows. "
+        "Use when you need to find context from any past conversation, not just "
+        "what was observed about a specific peer."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "What to search for across the entire workspace.",
+            },
+            "max_tokens": {
+                "type": "integer",
+                "description": "Token budget for returned context (default 800, max 2000).",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+
+ALL_TOOL_SCHEMAS = [PROFILE_SCHEMA, SEARCH_SCHEMA, REASONING_SCHEMA, CONTEXT_SCHEMA, CONCLUDE_SCHEMA, CONCLUDE_LIST_SCHEMA, CONCLUDE_SEARCH_SCHEMA, WORKSPACE_SEARCH_SCHEMA]
 
 
 # ---------------------------------------------------------------------------
@@ -616,7 +685,10 @@ class HonchoMemoryProvider(MemoryProvider):
                 "honcho_search for raw excerpts, honcho_context for raw peer context, "
                 "honcho_reasoning for synthesized answers (pass reasoning_level "
                 "minimal/low/medium/high/max — you pick the depth per call), "
-                "honcho_conclude to save facts about the user. "
+                "honcho_conclude to save facts about the user, "
+                "honcho_conclude_list to list all saved facts, "
+                "honcho_conclude_search to search over saved facts, "
+                "honcho_workspace_search for cross-session search. "
                 "No automatic context injection — you must use tools to access memory."
             )
         else:  # hybrid
@@ -627,7 +699,10 @@ class HonchoMemoryProvider(MemoryProvider):
                 "honcho_search for raw excerpts, honcho_context for raw peer context, "
                 "honcho_reasoning for synthesized answers (pass reasoning_level "
                 "minimal/low/medium/high/max — you pick the depth per call), "
-                "honcho_conclude to save facts about the user."
+                "honcho_conclude to save facts about the user, "
+                "honcho_conclude_list to list all saved facts, "
+                "honcho_conclude_search to search over saved facts, "
+                "honcho_workspace_search for cross-session search."
             )
 
         return header
@@ -1404,6 +1479,33 @@ class HonchoMemoryProvider(MemoryProvider):
                 if ok:
                     return json.dumps({"result": f"Conclusion saved for {peer}: {conclusion}"})
                 return tool_error("Failed to save conclusion.")
+
+            elif tool_name == "honcho_conclude_list":
+                peer = args.get("peer", "user")
+                items = self._manager.list_conclusions(self._session_key, peer=peer)
+                if not items:
+                    return json.dumps({"result": "No conclusions found.", "count": 0})
+                return json.dumps({"result": items, "count": len(items)})
+
+            elif tool_name == "honcho_conclude_search":
+                query = args.get("query", "")
+                if not query:
+                    return tool_error("Missing required parameter: query")
+                peer = args.get("peer", "user")
+                items = self._manager.search_conclusions(self._session_key, query, peer=peer)
+                if not items:
+                    return json.dumps({"result": "No matching conclusions found."})
+                return json.dumps({"result": items, "count": len(items)})
+
+            elif tool_name == "honcho_workspace_search":
+                query = args.get("query", "")
+                if not query:
+                    return tool_error("Missing required parameter: query")
+                max_tokens = min(int(args.get("max_tokens", 800)), 2000)
+                result = self._manager.workspace_search(query, max_tokens=max_tokens)
+                if not result:
+                    return json.dumps({"result": "No relevant context found in workspace."})
+                return json.dumps({"result": result})
 
             return tool_error(f"Unknown tool: {tool_name}")
 

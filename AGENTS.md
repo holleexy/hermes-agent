@@ -1276,6 +1276,41 @@ def profile_env(tmp_path, monkeypatch):
 
 ---
 
+## Boundary Verify Reference (Codex CLI)
+
+Hermes has no native integration with OpenAI Codex CLI. Codex lacks session-lifecycle hooks (ADR-004 gap), so any automated commit made by Codex bypasses normal safety checks. Use the `codex-verify` wrapper below to enforce a 5-step pipeline before each `git commit`.
+
+| Step | Boundary | What it checks | Failure action |
+|------|----------|----------------|----------------|
+| 1 | Workspace | Cwd is inside a clean git repo; no merge/rebase in progress | Blocks commit |
+| 2 | Scope | Staged diff hunk count ≤ `CODEX_VERIFY_MAX_HUNKS` (default 50) | Blocks commit |
+| 3 | Safety | Diff does not match secret/credential regex patterns | Blocks commit |
+| 4 | Quality | Runs `ruff`, `eslint`, `mypy`, `shellcheck` on changed files if present | Blocks commit |
+| 5 | Confirmation | Interactive y/N prompt before commit (skippable with `-y` or env) | Blocks commit |
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `CODEX_VERIFY_MAX_HUNKS` | 50 | Max staged hunks allowed |
+| `CODEX_VERIFY_SECRET_PATTERNS` | `password\|secret\|token\|api_key\|...` | Regex for secret detection |
+| `CODEX_VERIFY_SKIP_CONFIRM` | 0 | Set to 1 to skip interactive prompt |
+| `CODEX_VERIFY_SKIP_STEPS` | — | Comma-separated list of steps to skip (1–5) |
+
+### Usage
+
+```bash
+# Drop-in replacement for `codex`
+codex-verify [codex arguments...]
+
+# Or run verify manually against the current repo
+bash bin/codex-verify --internal-verify
+```
+
+Implementation lives in the `bin/codex-verify` script (bash, self-contained, no dependencies beyond coreutils + git).
+
+---
+
 ## Testing
 
 **ALWAYS use `scripts/run_tests.sh`** — do not call `pytest` directly. The script enforces

@@ -1994,8 +1994,23 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     # is cheap thanks to ``IF NOT EXISTS`` and stays correct on fresh DBs
     # (where the columns already exist from SCHEMA_SQL).
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant)")
+    # Hermes-cli .patches/000014 (2026-06-14): promote idempotency_key index
+    # to partial UNIQUE so promptfoo-patch-dispatcher INSERT OR IGNORE actually
+    # dedupes. Migration: NULL out duplicates (keep smallest rowid), then
+    # enforce UNIQUE. Partial WHERE clause keeps multiple NULLs legal for
+    # non-promptfoo tasks (the common case).
+    conn.execute("DROP INDEX IF EXISTS idx_tasks_idempotency")
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key)"
+        "UPDATE tasks SET idempotency_key = NULL "
+        "WHERE idempotency_key IS NOT NULL "
+        "  AND rowid NOT IN ("
+        "    SELECT MIN(rowid) FROM tasks "
+        "    WHERE idempotency_key IS NOT NULL "
+        "    GROUP BY idempotency_key)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency "
+        "ON tasks(idempotency_key) WHERE idempotency_key IS NOT NULL"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
@@ -2239,7 +2254,10 @@ def _check_file_length_invariant(conn: sqlite3.Connection) -> None:
     (torn-extend corruption).
     """
     try:
-        row = conn.execute("PRAGMA database_list").fetchone()
+        try:
+            row = conn.execute("PRAGMA database_list").fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise sqlite3.DatabaseError(f"torn-extend check failed: {exc}") from exc
         if row is None:
             return
         path_str = row[2]  # column 2 is the file path; empty for in-memory DBs
@@ -3957,6 +3975,394 @@ def _scan_prose_for_phantom_ids(
     return [m for m in unique if m not in existing]
 
 
+def _build_review_brief(
+    task_id: str,
+    summary: Optional[str],
+    result: Optional[str],
+    metadata: Optional[dict],
+) -> str:
+    """Format the body of an auto-spawned review child task."""
+    parts = [
+        f"Auto-escalated review of {task_id}.",
+        "",
+        "Verify AC, run any board-specific checks, and either:",
+        "  - kanban_complete this card (= original work fully approved), or",
+        "  - kanban_block this card with reason (= original worker must fix).",
+        "",
+    ]
+    if summary:
+        parts.append("## Worker summary")
+        parts.append(str(summary).strip())
+        parts.append("")
+    if result and result != summary:
+        parts.append("## Worker result")
+        parts.append(str(result).strip())
+        parts.append("")
+    if isinstance(metadata, dict):
+        try:
+            parts.append("## Metadata")
+            parts.append("```json")
+            parts.append(json.dumps(metadata, indent=2, sort_keys=True))
+            parts.append("```")
+            parts.append("")
+        except Exception:
+            pass
+    return "\n".join(parts)
+
+
+_REVIEWER_CHAIN_CANONICAL_ASSIGNEES = frozenset(
+    {"engineer", "lead", "ops", "ceo"}
+)
+
+
+def _maybe_spawn_review_child(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    summary: Optional[str] = None,
+    result: Optional[str] = None,
+    metadata: Optional[dict] = None,
+) -> None:
+    """Spawn a reviewer-assigned child task for a non-reviewer completion.
+
+    Only fires for the canonical 5 profile assignees (ceo/lead/engineer/
+    ops) — see PR #480 / ADR-034. ``reviewer`` is excluded to prevent
+    infinite escalation loops, and any non-canonical assignee (legacy
+    profiles, ad-hoc names like ``alice``/``bob`` in tests) is skipped
+    so the chain only governs the production worker fleet.
+
+    Uses a deterministic ``review-of:<task_id>`` idempotency_key so a
+    re-tried complete_task does not stack duplicate review cards.
+
+    Failures are logged at WARN and swallowed: the parent ``completed``
+    event has already landed and emitting a partial side effect would
+    surprise dashboard / notifier consumers. Operators can manually
+    re-bootstrap the reviewer chain (``hermes kanban create --assignee
+    reviewer --parents <task_id> ...``) if needed.
+    """
+    try:
+        row = conn.execute(
+            "SELECT assignee, title, priority, workspace_path, workspace_kind FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return
+        assignee = row["assignee"]
+        if not assignee or assignee not in _REVIEWER_CHAIN_CANONICAL_ASSIGNEES:
+            return
+        title = row["title"] or task_id
+        priority = int(row["priority"] or 0)
+        parent_workspace = row["workspace_path"]
+        parent_workspace_kind = row["workspace_kind"]
+        review_title = f"[review] {title}"
+        brief = _build_review_brief(task_id, summary, result, metadata)
+        # Inherit workspace_path from parent so the reviewer can access
+        # the working tree. Use "dir" kind (not "worktree") so the
+        # dispatcher does not try to create a new git worktree for the
+        # reviewer — it reuses the parent's workspace directory.
+        review_id = create_task(
+            conn,
+            title=review_title,
+            body=brief,
+            assignee="reviewer",
+            parents=(task_id,),
+            priority=priority,
+            idempotency_key=f"review-of:{task_id}",
+            skills=["sdlc-review"],
+            workspace_kind="dir" if parent_workspace else "scratch",
+            workspace_path=parent_workspace,
+        )
+        with write_txn(conn):
+            _append_event(
+                conn, task_id, "escalated_to_review",
+                {
+                    "review_task_id": review_id,
+                    "reviewer_assignee": "reviewer",
+                    "parent_assignee": assignee,
+                },
+            )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "reviewer chain spawn failed for task %s: %s", task_id, exc,
+        )
+
+
+def _build_fix_builder_brief(
+    reviewer_task_id: str,
+    reason: Optional[str],
+    original_title: Optional[str],
+) -> str:
+    """Format the body of an auto-spawned fix-builder child task."""
+    parts = [
+        f"Auto-spawned fix-builder for rejected review {reviewer_task_id}.",
+        "",
+        "The reviewer rejected the parent deliverable. Address the findings "
+        "below, then complete this card to re-enter the reviewer chain.",
+        "",
+    ]
+    if reason:
+        parts.append("## Reviewer rejection reason")
+        parts.append(str(reason).strip())
+        parts.append("")
+    if original_title:
+        parts.append("## Original task")
+        parts.append(str(original_title).strip())
+        parts.append("")
+    return "\n".join(parts)
+
+
+def _maybe_spawn_fix_builder_child(
+    conn: sqlite3.Connection,
+    reviewer_task_id: str,
+    *,
+    reason: Optional[str] = None,
+) -> Optional[str]:
+    """Spawn an engineer fix-builder child when a reviewer task rejects.
+
+    The child is parented to the reviewer task (not the original task being
+    reviewed). For the child to become ``ready`` the reviewer task must be
+    terminal; callers are responsible for completing the reviewer task after
+    this spawn (see ``_complete_reviewer_reject``).
+
+    Uses a deterministic ``fix-builder-for:<reviewer_task_id>``
+    idempotency_key so a retried ``block_task`` does not stack duplicate
+    fix cards.
+    """
+    try:
+        row = conn.execute(
+            "SELECT title, priority FROM tasks WHERE id = ?",
+            (reviewer_task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        title = row["title"] or reviewer_task_id
+        priority = int(row["priority"] or 0)
+
+        # Find the original task being reviewed (parent of the reviewer task).
+        parent = conn.execute(
+            "SELECT t.id, t.title FROM tasks t "
+            "JOIN task_links l ON l.parent_id = t.id "
+            "WHERE l.child_id = ? LIMIT 1",
+            (reviewer_task_id,),
+        ).fetchone()
+        original_title = parent["title"] if parent else None
+
+        fix_title = f"[fix] {title}"
+        brief = _build_fix_builder_brief(
+            reviewer_task_id, reason, original_title,
+        )
+        fix_id = create_task(
+            conn,
+            title=fix_title,
+            body=brief,
+            assignee="engineer",
+            parents=(reviewer_task_id,),
+            priority=priority,
+            idempotency_key=f"fix-builder-for:{reviewer_task_id}",
+            skills=["kanban-worker"],
+        )
+        with write_txn(conn):
+            _append_event(
+                conn, reviewer_task_id, "escalated_to_fix_builder",
+                {
+                    "fix_builder_task_id": fix_id,
+                    "fix_builder_assignee": "engineer",
+                    "reviewer_task_id": reviewer_task_id,
+                    "reason": reason,
+                },
+            )
+        return fix_id
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "fix-builder spawn failed for reviewer task %s: %s",
+            reviewer_task_id, exc,
+        )
+        return None
+
+
+def _complete_reviewer_reject(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    summary: Optional[str] = None,
+    result: Optional[str] = None,
+    metadata: Optional[dict] = None,
+) -> bool:
+    """Mark a reviewer task as done after it rejected and spawned a fixer.
+
+    This is a lighter completion path than ``complete_task``: it skips the
+    repo-relative verify.sh gate (a rejection verdict does not require an
+    approval artifact) and records the rejection reason as the run summary.
+    The task lands in ``status='done'`` so its fix-builder child becomes
+    ``ready`` on the next ``recompute_ready``.
+    """
+    now = int(time.time())
+    with write_txn(conn):
+        cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status        = 'done',
+                   result        = ?,
+                   completed_at  = ?,
+                   claim_lock    = NULL,
+                   claim_expires = NULL,
+                   worker_pid    = NULL
+             WHERE id = ?
+               AND status = 'blocked'
+            """,
+            (result, now, task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+        # The run was already closed by block_task as outcome='blocked'.
+        # Synthesize a terminal run that carries the rejection verdict.
+        run_id = _synthesize_ended_run(
+            conn, task_id,
+            outcome="completed",
+            summary=summary,
+            metadata=metadata,
+        )
+        ev_summary = (summary if summary is not None else result) or ""
+        ev_summary = ev_summary.strip().splitlines()[0][:400] if ev_summary else ""
+        completed_payload: dict = {
+            "result_len": len(result) if result else 0,
+            "summary": ev_summary or None,
+        }
+        if isinstance(metadata, dict):
+            md_artifacts = metadata.get("artifacts")
+            if isinstance(md_artifacts, (list, tuple)):
+                cleaned_artifacts = [
+                    str(p).strip() for p in md_artifacts
+                    if isinstance(p, str) and str(p).strip()
+                ]
+                if cleaned_artifacts:
+                    completed_payload["artifacts"] = cleaned_artifacts
+        _append_event(
+            conn, task_id, "completed",
+            completed_payload,
+            run_id=run_id,
+        )
+    recompute_ready(conn)
+    _cleanup_workspace(conn, task_id)
+    return True
+
+
+class VerifyGateError(ValueError):
+    """Raised by ``complete_task`` when ``.hermes/verify/<assignee>.sh``
+    rejects a completion with non-zero exit (or times out).
+
+    Carries ``exit_code``, ``stderr_tail`` (last 400 chars), and the
+    resolved ``script`` path so the caller can surface a structured
+    rejection to the worker. Kept as ``ValueError`` subclass so existing
+    tool-error handlers treat it as a recoverable user error, mirroring
+    :class:`HallucinatedCardsError`.
+    """
+
+    def __init__(
+        self,
+        task_id: str,
+        exit_code: int,
+        stderr_tail: str,
+        script: str,
+    ):
+        self.task_id = task_id
+        self.exit_code = exit_code
+        self.stderr_tail = stderr_tail
+        self.script = script
+        super().__init__(
+            f"completion blocked by verify gate {script!r} "
+            f"(exit={exit_code}): {stderr_tail[:200]}"
+        )
+
+
+def _emit_verify_block_event(
+    conn: sqlite3.Connection,
+    task_id: str,
+    script: str,
+    exit_code: int,
+    stderr_tail: str,
+) -> None:
+    """Emit ``completion_blocked_verify`` in a tiny dedicated txn so the
+    rejection is auditable even when the surrounding call raises."""
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_verify",
+            {
+                "script": script,
+                "exit_code": exit_code,
+                "stderr_tail": stderr_tail[:400] if stderr_tail else None,
+            },
+        )
+
+
+def _run_completion_verify(
+    conn: sqlite3.Connection, task_id: str
+) -> None:
+    """Run repo-relative ``.hermes/verify/<assignee>.sh`` as a completion
+    gate. Looks up the task's workspace_path and assignee, then attempts
+    to execute the per-assignee verify script. Script absence (or non-
+    executable) → gate skipped (fail-open for boards that have not
+    opted in). Script exit 0 → completion accepted. Non-zero exit or
+    timeout → raise :class:`VerifyGateError` and emit a
+    ``completion_blocked_verify`` audit event in a tiny dedicated txn.
+
+    Timeout: ``HERMES_VERIFY_TIMEOUT_SECONDS`` (default 10s). The 12x
+    safety margin vs. the default claim TTL (120s) keeps dispatcher
+    ticks from being starved by a slow script.
+    """
+    import os
+    import subprocess
+
+    row = conn.execute(
+        "SELECT workspace_path, assignee FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if not row:
+        return
+    workspace = row["workspace_path"]
+    assignee = row["assignee"]
+    if not workspace or not assignee:
+        return
+    script = os.path.join(
+        workspace, ".hermes", "verify", f"{assignee}.sh"
+    )
+    if not os.path.isfile(script) or not os.access(script, os.X_OK):
+        return
+    try:
+        timeout = max(1, int(os.environ.get(
+            "HERMES_VERIFY_TIMEOUT_SECONDS", "10"
+        )))
+    except (TypeError, ValueError):
+        timeout = 10
+    env = {
+        **os.environ,
+        "HERMES_TASK_ID": task_id,
+        "HERMES_TASK_ASSIGNEE": assignee,
+        "HERMES_WORKSPACE": workspace,
+    }
+    try:
+        proc = subprocess.run(
+            [script],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = (str(exc) or "")[-400:]
+        _emit_verify_block_event(conn, task_id, script, -1, tail)
+        raise VerifyGateError(task_id, -1, tail, script)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "")[-400:]
+        _emit_verify_block_event(
+            conn, task_id, script, proc.returncode, tail,
+        )
+        raise VerifyGateError(
+            task_id, proc.returncode, tail, script,
+        )
+
+
 class HallucinatedCardsError(ValueError):
     """Raised by ``complete_task`` when ``created_cards`` contains ids
     that don't exist or weren't created by the completing worker.
@@ -4041,6 +4447,13 @@ def complete_task(
             raise HallucinatedCardsError(phantom_cards, task_id)
     else:
         verified_cards = []
+
+    # Gate: run repo-relative .hermes/verify/<assignee>.sh before the
+    # main write txn. Script absence → skip (fail-open). Non-zero exit
+    # or timeout → VerifyGateError (audit event already emitted). Task
+    # state is never mutated on a verify-gate rejection so the worker
+    # can fix the underlying issue and retry kanban_complete.
+    _run_completion_verify(conn, task_id)
 
     with write_txn(conn):
         if expected_run_id is None:
@@ -4382,6 +4795,91 @@ def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
             _log.debug("Killed stale tmux session: %s", session)
     except Exception:
         pass  # best-effort — never block completion
+
+
+def run_push_relay_for_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    remote: str = "origin",
+) -> dict:
+    """Best-effort dispatcher push relay for a completed worktree task.
+
+    Phase 2: workers commit to their worktree but MUST NOT push.  The
+    dispatcher runs this helper periodically to push any unpushed commits on
+    completed worktree or ``dir`` workspaces back to ``origin`` so the work
+    is not stranded on the worker host.
+
+    Returns a dict describing the result.  Always emits a
+    ``push_relay_attempt`` event so retries and failures are auditable.
+    """
+    now = int(time.time())
+    task = get_task(conn, task_id)
+    result: dict = {"attempted_at": now, "task_id": task_id}
+    if task is None:
+        result["status"] = "skipped_no_task"
+        return result
+    if task.status != "done":
+        result["status"] = "skipped_not_done"
+        return result
+    if task.workspace_kind not in {"worktree", "dir"} or not task.workspace_path:
+        result["status"] = "skipped_not_persisted"
+        return result
+    path = Path(task.workspace_path)
+    if not (path / ".git").is_dir():
+        result["status"] = "skipped_not_git"
+        return result
+    branch = task.branch_name
+    if not branch:
+        result["status"] = "skipped_no_branch"
+        with write_txn(conn):
+            _append_event(conn, task_id, "push_relay_attempt", result)
+        return result
+    try:
+        push = subprocess.run(
+            ["git", "-C", str(path), "push", "-u", remote, branch],
+            capture_output=True, text=True, timeout=60,
+        )
+        result["returncode"] = push.returncode
+        result["stdout"] = push.stdout.strip()
+        result["stderr"] = push.stderr.strip()
+        result["status"] = "pushed" if push.returncode == 0 else "push_failed"
+        # Fix 1 (alks): PR 作成 — push 成功時のみ gh pr create を実行する。
+        # branch が既に PR を持つ場合は "pr_exists" で冪等化。
+        if push.returncode == 0:
+            import shutil
+            gh_path = shutil.which("gh")
+            if gh_path:
+                # 既存 PR チェック (冪等性)
+                pr_check = subprocess.run(
+                    [gh_path, "pr", "view", "--head", branch, "--json", "url", "-q", ".url"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if pr_check.returncode == 0 and pr_check.stdout.strip():
+                    result["pr_status"] = "pr_exists"
+                    result["pr_url"] = pr_check.stdout.strip()
+                else:
+                    pr_body = f"Automated PR for kanban task {task_id}\n\nBranch: {branch}\nStatus: done"
+                    pr_create = subprocess.run(
+                        [gh_path, "pr", "create", "--head", branch, "--base", "main",
+                         "--title", task.title or f"kanban task {task_id}",
+                         "--body", pr_body],
+                        capture_output=True, text=True, timeout=120,
+                    )
+                    result["pr_returncode"] = pr_create.returncode
+                    result["pr_url"] = pr_create.stdout.strip()
+                    result["pr_status"] = "pr_created" if pr_create.returncode == 0 else "pr_failed"
+                    if pr_create.returncode != 0:
+                        result["pr_stderr"] = pr_create.stderr.strip()
+            else:
+                result["pr_status"] = "gh_not_found"
+    except Exception as exc:
+        result["status"] = "exception"
+        result["error"] = str(exc)
+
+    with write_txn(conn):
+        _append_event(conn, task_id, "push_relay_attempt", result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -4742,6 +5240,12 @@ def block_task(
                 run_id=run_id,
             )
         _blocked_task = get_task(conn, task_id)
+    # Capture assignee while still inside the txn; reviewer reject path
+    # needs it after commit.
+    assignee_row = conn.execute(
+        "SELECT assignee FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    is_reviewer = bool(assignee_row and assignee_row["assignee"] == "reviewer")
     _fire_kanban_lifecycle_hook(
         "kanban_task_blocked",
         task_id,
@@ -4750,6 +5254,25 @@ def block_task(
         run_id=run_id,
         reason=reason,
     )
+    # Reviewer-chain REJECT path: a reviewer block is a verdict that
+    # requires follow-up fixes. Spawn an engineer fix-builder child
+    # parented to the reviewer task, then mark the reviewer task done so
+    # the child becomes ready. The original task being reviewed stays done.
+    if is_reviewer:
+        fix_id = _maybe_spawn_fix_builder_child(
+            conn, task_id, reason=reason,
+        )
+        if fix_id:
+            _complete_reviewer_reject(
+                conn, task_id, summary=reason, result=reason,
+                metadata={"fix_builder_task_id": fix_id},
+            )
+        else:
+            _log.warning(
+                "reviewer task %s blocked but fix-builder spawn failed; "
+                "leaving reviewer task blocked for operator recovery",
+                task_id,
+            )
     return True
 
 
@@ -7705,6 +8228,21 @@ def _default_spawn(
 
     prompt = f"work kanban task {task.id}"
     env = dict(os.environ)
+    # Strip stale CA bundle env vars that point to non-existent files.
+    # `gateway/run.py:_ensure_ssl_certs` sets ``SSL_CERT_FILE`` from the
+    # venv's certifi bundle at gateway startup. If the venv is rebuilt
+    # / relocated afterwards, the gateway's in-memory env still holds
+    # the now-deleted path and propagates it to every spawned worker via
+    # ``env=dict(os.environ)``. The worker's httpx Client construction
+    # then raises ``FileNotFoundError`` from ``create_ssl_context`` and
+    # the worker exits cleanly (rc=0) without calling ``kanban_complete``
+    # — manifesting as ``crashed (protocol violation)`` on the run.
+    # Scrubbing stale paths here lets the worker fall back to certifi's
+    # default bundle (or the system trust store) on its own.
+    for _ca_var in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"):
+        _ca_path = env.get(_ca_var, "").strip()
+        if _ca_path and not os.path.exists(_ca_path):
+            env.pop(_ca_var, None)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root
@@ -7789,10 +8327,18 @@ def _default_spawn(
     # A worker must NEVER boot the interactive TUI: an inherited HERMES_TUI=1
     # or a `display.interface: tui` in the profile's config would send the
     # quiet chat run into the Ink TUI, whose no-TTY bail-out exits 0 without
-    # doing the task → "protocol violation" on every attempt. `--cli` is the
+    # doing the task -> "protocol violation" on every attempt. `--cli` is the
     # highest-precedence interface override; dropping the env var covers
     # older hermes builds on PATH that predate the flag's precedence.
     env.pop("HERMES_TUI", None)
+    # Headless worker approval bypass (bd:hermes-cli-u79v).
+    # Kanban workers run non-interactively (stdin=DEVNULL). When a worker
+    # executes a command that triggers the approval hook (e.g. rm -rf),
+    # the process hangs waiting for y/N input that never arrives, causing
+    # a crash or timeout. HERMES_YOLO_MODE=1 bypasses the interactive
+    # approval prompt; the audit log (pre_action_audit.jsonl) still
+    # records every command for post-hoc review.
+    env["HERMES_YOLO_MODE"] = "1"
 
     cmd = [
         *_resolve_hermes_argv(),

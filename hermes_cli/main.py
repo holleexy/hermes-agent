@@ -10259,6 +10259,22 @@ def _cmd_update_impl(args, gateway_mode: bool):
             # Never let the cron safety net break an otherwise-good update.
             logger.debug("Cron jobs auto-restore check failed: %s", exc)
 
+        # Safety net: also detect deletion (not just empty-file) during update.
+        # cron/jobs.py's load_jobs() provides recovery at scheduler level, but
+        # this block surfaces a warning in the hermes update output immediately.
+        try:
+            from hermes_cli.backup import restore_cron_jobs_if_missing
+
+            cron_missing_restore = restore_cron_jobs_if_missing()
+            if cron_missing_restore:
+                print()
+                print(
+                    "  ⚠️  cron/jobs.json was deleted during this update — "
+                    f"restored {cron_missing_restore['job_count']} job(s) from SSOT."
+                )
+        except Exception as exc:
+            logger.debug("Cron jobs missing-file restore check failed: %s", exc)
+
         print()
         print("✓ Update complete!")
 

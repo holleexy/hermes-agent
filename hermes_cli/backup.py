@@ -993,6 +993,7 @@ def restore_quick_snapshot(
 # Relative path of the cron job database inside HERMES_HOME. Kept in sync with
 # the entry in ``_QUICK_STATE_FILES`` and with ``cron/jobs.py``'s ``JOBS_FILE``.
 _CRON_JOBS_REL = "cron/jobs.json"
+_CRON_JOBS_SSOT_REL = "cron/ssot/jobs.ssot.json"
 
 
 def _count_cron_jobs(path: Path) -> Optional[int]:
@@ -1096,6 +1097,50 @@ def restore_cron_jobs_if_emptied(
         snap_count,
     )
     return {"restored": True, "job_count": snap_count, "snapshot_id": snapshot_id}
+
+
+def restore_cron_jobs_if_missing(
+    hermes_home: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Safety net: restore jobs.json from the SSOT copy when the live file has
+    been deleted unexpectedly (not just emptied).
+
+    Unlike :func:`restore_cron_jobs_if_emptied`, which only runs during
+    ``hermes update``, this function is safe to call at any time — e.g. from
+    the cron scheduler's ``tick()`` or on gateway startup.  The recovery
+    source is the SSOT file (``cron/ssot/jobs.ssot.json``) rather than a
+    time-bound snapshot, so it is always available.
+
+    Returns ``None`` when the live file already exists (the common path).
+    On a successful restore, returns ``{"restored": True, "job_count": N,
+    "ssot_path": "..."}``.
+    """
+    home = hermes_home or get_hermes_home()
+    live_path = home / _CRON_JOBS_REL
+
+    if live_path.is_file():
+        return None  # File exists; let restore_cron_jobs_if_emptied handle the empty case.
+
+    ssot_path = home / _CRON_JOBS_SSOT_REL
+    ssot_count = _count_cron_jobs(ssot_path)
+    if not ssot_count:
+        return None  # No SSOT or SSOT is empty — nothing to restore.
+
+    try:
+        live_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ssot_path, live_path)
+    except (OSError, PermissionError) as exc:
+        logger.error(
+            "cron/jobs.json is missing and auto-restore from SSOT failed: %s", exc
+        )
+        return None
+
+    logger.warning(
+        "Restored %d cron job(s) from SSOT %s (cron/jobs.json was missing)",
+        ssot_count,
+        ssot_path,
+    )
+    return {"restored": True, "job_count": ssot_count, "ssot_path": str(ssot_path)}
 
 
 def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> int:

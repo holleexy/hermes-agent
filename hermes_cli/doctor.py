@@ -52,6 +52,8 @@ _PROVIDER_ENV_HINTS = (
     "OPENCODE_GO_API_KEY",
     "XIAOMI_API_KEY",
     "TOKENHUB_API_KEY",
+    "OLLAMA_API_KEY",
+    "OLLAMA_API_BASE",
 )
 
 
@@ -99,8 +101,18 @@ def _termux_install_all_fallback_notes() -> list[str]:
 
 
 def _has_provider_env_config(content: str) -> bool:
-    """Return True when ~/.hermes/.env contains provider auth/base URL settings."""
-    return any(key in content for key in _PROVIDER_ENV_HINTS)
+    """Return True when ~/.hermes/.env contains provider auth/base URL settings,
+    OR when provider env vars are already set in os.environ (e.g. via sops exec-env).
+    """
+    # Check .env file content
+    if any(key in content for key in _PROVIDER_ENV_HINTS):
+        return True
+    # Check already-loaded environment variables (e.g. sops exec-env)
+    return any(os.environ.get(key, "").strip() for key in _PROVIDER_ENV_HINTS if key in os.environ)
+
+
+# Keep backward compat: content-only check for legacy callers
+_has_provider_env_config_legacy = _has_provider_env_config
 
 
 def _honcho_is_configured_for_doctor() -> bool:

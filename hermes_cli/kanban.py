@@ -25,8 +25,19 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_storage as _ks
 from hermes_cli import kanban_swarm as ks
 from hermes_cli.profiles import get_active_profile_name
+
+
+def _get_storage():
+    """Return the active KanbanStorage backend selected by KANBAN_STORAGE env.
+
+    Re-resolved on every call so KANBAN_STORAGE changes during the process
+    lifetime (test fixtures, dispatcher spawn) take effect immediately.
+    Cheap: get_storage() returns a process-wide singleton.
+    """
+    return _ks.get_storage()
 
 
 # ---------------------------------------------------------------------------
@@ -1325,8 +1336,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    with kb.connect_closing() as conn:
-        task_id = kb.create_task(
+    _storage = _get_storage()
+    with _storage.connect_closing() as conn:
+        task_id = _storage.create_task(
             conn,
             title=args.title,
             body=args.body,
@@ -1348,7 +1360,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_max_turns=getattr(args, "goal_max_turns", None),
             initial_status=getattr(args, "initial_status", "running"),
         )
-        task = kb.get_task(conn, task_id)
+        task = _storage.get_task(conn, task_id)
     if getattr(args, "json", False):
         print(json.dumps(_task_to_dict(task), indent=2, ensure_ascii=False))
     else:
@@ -1403,11 +1415,12 @@ def _cmd_list(args: argparse.Namespace) -> int:
     assignee = args.assignee
     if args.mine and not assignee:
         assignee = _profile_author()
-    with kb.connect_closing() as conn:
+    _storage = _get_storage()
+    with _storage.connect_closing() as conn:
         # Cheap "mini-dispatch": recompute ready so list output reflects
         # dependencies that may have cleared since the last dispatcher tick.
-        kb.recompute_ready(conn)
-        tasks = kb.list_tasks(
+        _storage.recompute_ready(conn)
+        tasks = _storage.list_tasks(
             conn,
             assignee=assignee,
             status=args.status,
@@ -1452,20 +1465,22 @@ def _cmd_show(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    with kb.connect_closing() as conn:
-        task = kb.get_task(conn, args.task_id)
+    _storage = _get_storage()
+    with _storage.connect_closing() as conn:
+        task = _storage.get_task(conn, args.task_id)
         if not task:
             print(f"no such task: {args.task_id}", file=sys.stderr)
             return 1
-        comments = kb.list_comments(conn, args.task_id)
-        events = kb.list_events(conn, args.task_id)
-        parents = kb.parent_ids(conn, args.task_id)
-        children = kb.child_ids(conn, args.task_id)
-        runs = kb.list_runs(conn, args.task_id, **rsk)
-        # Workers hand off via ``task_runs.summary``; ``tasks.result`` is left NULL unless the caller explicitly passed
+        comments = _storage.list_comments(conn, args.task_id)
+        events = _storage.list_events(conn, args.task_id)
+        parents = _storage.parent_ids(conn, args.task_id)
+        children = _storage.child_ids(conn, args.task_id)
+        runs = _storage.list_runs(conn, args.task_id, **rsk)
+        # Workers hand off via ``task_runs.summary`` (kanban-worker skill);
+        # ``tasks.result`` is left NULL unless the caller explicitly passed
         # ``result=``. Surfacing the latest summary here keeps ``show`` from
         # looking like a no-op when the worker actually did real work.
-        latest_summary = kb.latest_summary(conn, args.task_id)
+        latest_summary = _storage.latest_summary(conn, args.task_id)
 
     if getattr(args, "json", False):
         payload = {
@@ -1892,9 +1907,10 @@ def _cmd_complete(args: argparse.Namespace) -> int:
             print(f"kanban: --metadata: {exc}", file=sys.stderr)
             return 2
     failed: list[str] = []
-    with kb.connect_closing() as conn:
+    _storage = _get_storage()
+    with _storage.connect_closing() as conn:
         for tid in ids:
-            if not kb.complete_task(
+            if not _storage.complete_task(
                 conn, tid,
                 result=args.result,
                 summary=summary,
@@ -1942,11 +1958,12 @@ def _cmd_block(args: argparse.Namespace) -> int:
     author = _profile_author()
     ids = [args.task_id] + list(getattr(args, "ids", None) or [])
     failed: list[str] = []
-    with kb.connect_closing() as conn:
+    _storage = _get_storage()
+    with _storage.connect_closing() as conn:
         for tid in ids:
             if reason:
-                kb.add_comment(conn, tid, author, f"BLOCKED: {reason}")
-            if not kb.block_task(
+                _storage.add_comment(conn, tid, author, f"BLOCKED: {reason}")
+            if not _storage.block_task(
                 conn,
                 tid,
                 reason=reason,
@@ -2078,17 +2095,21 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         print("at least one task_id is required", file=sys.stderr)
         return 1
     failed: list[str] = []
-    with kb.connect_closing() as conn:
-        if purge_ids:
+    if purge_ids:
+        # delete_archived_task is SQLite-only for now (no PG impl yet);
+        # keep the purge path on kb.* until PR-3c-v2 follow-up lands it.
+        with kb.connect_closing() as conn:
             for tid in purge_ids:
                 if not kb.delete_archived_task(conn, tid):
                     failed.append(tid)
                     print(f"cannot delete {tid} (must already be archived)", file=sys.stderr)
                 else:
                     print(f"Deleted {tid}")
-            return 0 if not failed else 1
+        return 0 if not failed else 1
+    _storage = _get_storage()
+    with _storage.connect_closing() as conn:
         for tid in ids:
-            if not kb.archive_task(conn, tid):
+            if not _storage.archive_task(conn, tid):
                 failed.append(tid)
                 print(f"cannot archive {tid}", file=sys.stderr)
             else:

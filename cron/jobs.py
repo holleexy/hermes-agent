@@ -824,6 +824,19 @@ def load_jobs() -> List[Dict[str, Any]]:
     jobs_file = _current_cron_store().jobs_file
     ensure_dirs()
     if not jobs_file.exists():
+        # Auto-restore from SSOT when jobs.json has been unexpectedly deleted.
+        # Provides sub-60s recovery at scheduler-tick level. Issue #296.
+        _ssot = jobs_file.parent / "ssot" / "jobs.ssot.json"
+        if _ssot.is_file():
+            try:
+                shutil.copy2(_ssot, jobs_file)
+                logger.warning(
+                    "cron/jobs.json was missing — auto-restored from SSOT %s",
+                    _ssot,
+                )
+            except OSError:
+                pass
+    if not jobs_file.exists():
         return []
 
     _strict_retry = False  # track whether we used the strict=False fallback
