@@ -15,11 +15,12 @@ import itertools
 import json
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from functools import wraps
+from functools import lru_cache, wraps
 import logging
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -193,6 +194,32 @@ def _hermes_version() -> str:
         return version("hermes-agent")
     except Exception:
         return "dev"
+
+
+@lru_cache(maxsize=1)
+def _runtime_git_commit_sha() -> str | None:
+    """Return the deployed source/build SHA without making run execution fragile."""
+    module_path = Path(__file__).resolve()
+    source_root = module_path.parents[2]
+    candidates = (source_root, *module_path.parents)
+    repo_root = next((path for path in candidates if (path / ".git").exists()), source_root)
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=1, check=False,
+        )
+        candidate = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", candidate):
+            return candidate
+    except Exception:
+        pass
+    try:
+        candidate = (repo_root / ".hermes_build_sha").read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", candidate):
+            return candidate
+    except Exception:
+        pass
+    return None
 
 
 # Default settings
@@ -3723,6 +3750,30 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     _RUN_STREAM_TTL = 300  # seconds before orphaned runs are swept
     _RUN_STATUS_TTL = 3600  # seconds to retain terminal run status for polling
+
+    @staticmethod
+    def _parse_external_correlation(body: Dict[str, Any]) -> Dict[str, str]:
+        """Accept the request-scoped metadata-only correlation envelope."""
+        from gateway.session_context import (
+            reset_external_correlation,
+            set_external_correlation,
+        )
+
+        metadata = body.get("metadata")
+        if metadata is None:
+            return {}
+        if not isinstance(metadata, dict):
+            raise ValueError("metadata must be an object")
+        value = metadata.get("external_correlation")
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("metadata.external_correlation must be an object")
+        token = set_external_correlation(value)
+        try:
+            return {key: item.strip() for key, item in value.items()}
+        finally:
+            reset_external_correlation(token)
 
     def _set_run_status(self, run_id: str, status: str, **fields: Any) -> Dict[str, Any]:
         return _api_runs._set_run_status(self, run_id, status, **fields)

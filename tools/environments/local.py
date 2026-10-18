@@ -231,6 +231,13 @@ def _inject_session_context_env(env: dict) -> None:
         elif _engaged:
             env.pop(var_name, None)
 
+    try:
+        from gateway.session_context import inject_paperclip_agent_token
+
+        inject_paperclip_agent_token(env)
+    except Exception:
+        env.pop("PAPERCLIP_API_KEY", None)
+
 
 def _filter_secret_env(
     items: Mapping[str, str], out: dict, *, unwrap_force: bool,

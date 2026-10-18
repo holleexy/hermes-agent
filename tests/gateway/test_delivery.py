@@ -138,6 +138,10 @@ class RecordingAdapter:
         self.calls.append({"chat_id": chat_id, "content": content, "metadata": metadata})
         return {"success": True}
 
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
+
     async def ensure_dm_topic(self, chat_id, topic_name, force_create=False):
         self.ensure_dm_topic_calls.append(
             {"chat_id": chat_id, "topic_name": topic_name, "force_create": force_create}
@@ -221,6 +225,10 @@ class StaleTopicAdapter:
             return SendResult(success=False, error="Bad Request: message thread not found")
         return SendResult(success=True, message_id="fresh-message")
 
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
+
     async def ensure_dm_topic(self, chat_id, topic_name, force_create=False):
         self.ensure_dm_topic_calls.append(
             {"chat_id": chat_id, "topic_name": topic_name, "force_create": force_create}
@@ -283,6 +291,10 @@ class FailingAdapter:
         return SendResult(success=False, error="route failed", retryable=False)
 
 
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
+
 # ---------------------------------------------------------------------------
 # Cron output truncation / adapter-aware chunking (issue #50126)
 # ---------------------------------------------------------------------------
@@ -299,6 +311,10 @@ class ChunkingAdapter:
         return {"success": True}
 
 
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
+
 class NonChunkingAdapter:
     """Adapter without splits_long_messages (default False — legacy behavior)."""
 
@@ -309,6 +325,10 @@ class NonChunkingAdapter:
         self.calls.append({"chat_id": chat_id, "content": content, "metadata": metadata})
         return {"success": True}
 
+
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
 
 @pytest.mark.asyncio
 async def test_long_output_truncated_for_non_chunking_adapter(tmp_path, monkeypatch):

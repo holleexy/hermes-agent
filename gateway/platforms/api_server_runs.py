@@ -327,6 +327,8 @@ class _RunLaunch:
     request_profile: Any
     browser_control_principal: Any
     browser_control_transport_family: Any
+    external_correlation: Dict[str, str]
+    paperclip_agent_token: str = ""
 
     @property
     def approval_session_key(self) -> str:
@@ -412,12 +414,29 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         user_message = raw_input[-1].get("content", "") if isinstance(raw_input, list) else ""
     if not user_message:
         return _json_error(_openai_error, "No user message found in input", status=400)
+    try:
+        external_correlation = self._parse_external_correlation(body if isinstance(body, dict) else {})
+    except ValueError as exc:
+        return _json_error(_openai_error, str(exc), status=400)
     conversation_history, instructions, stored_session_id, history_err = (
         _resolve_conversation_history(self, body, raw_input, _openai_error=_openai_error))
     if history_err is not None:
         return history_err
     previous_response_id = body.get("previous_response_id")
-    session_id = body.get("session_id") or stored_session_id
+    paperclip_agent_token = body.get("paperclip_agent_token")
+    if paperclip_agent_token is not None and (
+        not isinstance(paperclip_agent_token, str)
+        or not paperclip_agent_token.strip()
+        or len(paperclip_agent_token) > 16_384
+    ):
+        return _json_error(_openai_error, "Invalid paperclip agent token", status=400)
+    paperclip_agent_token = paperclip_agent_token.strip() if isinstance(paperclip_agent_token, str) else ""
+    body_session_id = body.get("session_id")
+    entire_session_id = external_correlation.get("entire_session_id")
+    if body_session_id and entire_session_id and body_session_id != entire_session_id:
+        return _json_error(
+            _openai_error, "external correlation entire_session_id must match session_id", status=400)
+    session_id = body_session_id or stored_session_id
     route = self._resolve_route(body.get("model"))
     agent_overrides = _api_server._request_agent_overrides(body, virtual_model=self._model_name)
     selection_error = self._request_route_conflict_error(
@@ -488,7 +507,9 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
             **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
         request_profile=_api_server._api_request_profile.get(),
         browser_control_principal=_api_server._api_request_browser_control_principal.get(),
-        browser_control_transport_family=_api_server._api_request_browser_control_transport_family.get())
+        browser_control_transport_family=_api_server._api_request_browser_control_transport_family.get(),
+        paperclip_agent_token=paperclip_agent_token,
+        external_correlation=external_correlation)
     self._activate_admitted_request()
     task = self._active_run_tasks[run_id] = asyncio.create_task(_execute_run(self, launch, _api_server=_api_server))
     with suppress(TypeError):
@@ -500,7 +521,11 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
 
 def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_server):
     """Executor-thread body of one run; returns ``(result, usage)``."""
-    from gateway.session_context import clear_session_vars
+    from gateway.session_context import (
+        clear_session_vars, get_external_correlation,
+        reset_external_correlation, reset_paperclip_agent_token,
+        set_external_correlation, set_paperclip_agent_token,
+    )
     from gateway.hosted_room_execution_policy import (
         RoomExecutionPolicy, bind_room_execution_policy, reset_room_execution_policy)
     # No eager slash-worker pre-warm: slash.exec spawns one on demand (its error path already relies on that
@@ -537,6 +562,10 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
                 session_history_delivery="1" if run.session_history_delivery else "")
             if session_tokens:
                 resets.append((session_tokens, clear_session_vars))
+            if run.paperclip_agent_token:
+                resets.append(
+                    (set_paperclip_agent_token(run.paperclip_agent_token), reset_paperclip_agent_token))
+            resets.append((set_external_correlation(run.external_correlation), reset_external_correlation))
             if run.agent_kwargs["room_dispatch"] is not None:
                 policy = RoomExecutionPolicy.from_mapping(run.agent_kwargs["room_execution_policy"] or {})
                 resets.append((bind_room_execution_policy(policy), reset_room_execution_policy))
@@ -547,6 +576,7 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
             r = agent.run_conversation(
                 user_message=run.user_message, conversation_history=run.conversation_history,
                 task_id=effective_task_id)
+            correlation = get_external_correlation()
         finally:
             # Clear ownership now so a later stop can't reap work this run left running.
             _api_server._clear_turn_process_ownership(agent)
@@ -560,7 +590,12 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
                 for token, reset in resets:
                     with suppress(Exception):
                         reset(token)
-        return r, {key: getattr(agent, attr, 0) or 0 for key, attr in _USAGE_FIELDS}
+        correlation = get_external_correlation()
+        if run.external_correlation and any(
+            correlation.get(key) != value for key, value in run.external_correlation.items()
+        ):
+            correlation = dict(run.external_correlation)
+        return r, {key: getattr(agent, attr, 0) or 0 for key, attr in _USAGE_FIELDS}, correlation
 
 
 def _make_approval_notify(self, run: _RunLaunch, *, _api_server) -> Callable[[Dict[str, Any]], None]:
@@ -616,7 +651,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
                 **run.agent_kwargs)
         self._active_run_agents[run_id] = agent
         approval_notify = _make_approval_notify(self, run, _api_server=_api_server)
-        result, usage = await loop.run_in_executor(
+        result, usage, correlation = await loop.run_in_executor(
             None, lambda: _run_agent_sync(self, run, agent, approval_notify, _api_server=_api_server))
         if not isinstance(result, dict):
             result = {}
@@ -628,6 +663,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         else:
             # Undelivered steer text rides on the terminal event/status for client replay.
             extra = {"pending_steer": result["pending_steer"]} if result.get("pending_steer") else {}
+            if correlation:
+                extra["correlation"] = correlation
             _finish("completed", extra, output=result.get("final_response", ""), usage=usage)
     except asyncio.CancelledError:
         _finish("cancelled")

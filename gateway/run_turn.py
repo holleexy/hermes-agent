@@ -1168,6 +1168,7 @@ class GatewayTurnMixin:
                 copy_context().run,
                 lambda: _hyg_agent._compress_context(
                     _hyg_msgs, "", approx_tokens=plan.approx_tokens, commit_fence=_hyg_commit_fence,
+                    force=True,
                 ),
             )
             attempt.wait_started = time.monotonic()

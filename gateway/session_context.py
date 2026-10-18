@@ -51,6 +51,7 @@ _SESSION_VARS = (
 # ``async_delivery_supported()``).  _UNSET => supported (CLI, contextvar-unaware paths); stateless
 # adapters (API server, Kanban workers) opt OUT via ``supports_async_delivery = False`` at bind.
 _SESSION_ASYNC_DELIVERY = ContextVar("HERMES_SESSION_ASYNC_DELIVERY", default=_UNSET)
+_PAPERCLIP_AGENT_TOKEN: ContextVar = ContextVar("PAPERCLIP_API_KEY", default=_UNSET)
 
 # Request-local proof that the client resumes SessionDB history. No env fallback
 # or child-process export: a bound id alone cannot authorize detached delivery.
@@ -60,6 +61,21 @@ _SESSION_HISTORY_DELIVERY = ContextVar("HERMES_SESSION_HISTORY_DELIVERY", defaul
 _CRON_AUTO_DELIVER_PLATFORM = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", default=_UNSET)
 _CRON_AUTO_DELIVER_CHAT_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_CHAT_ID", default=_UNSET)
 _CRON_AUTO_DELIVER_THREAD_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_THREAD_ID", default=_UNSET)
+
+# Metadata-only identifiers supplied by a trusted API caller. Never mirrored
+# into os.environ or inherited by subprocesses.
+_EXTERNAL_CORRELATION: ContextVar = ContextVar("HERMES_EXTERNAL_CORRELATION", default=_UNSET)
+_EXTERNAL_CORRELATION_FIELDS = frozenset({
+    "paperclip_issue_id",
+    "paperclip_run_id",
+    "company_brain_correlation_id",
+    "entire_session_id",
+    "git_commit_sha",
+    "langfuse_trace_id",
+    "model_request_id",
+    "omniroute_provider_path",
+})
+_EXTERNAL_CORRELATION_MAX_VALUE_LENGTH = 256
 
 # Legacy env-var name -> ContextVar for get_session_env (_SESSION_ASYNC_DELIVERY deliberately
 # absent: it is a bool capability, read via async_delivery_supported).
@@ -76,6 +92,47 @@ def _runtime_cwd(func: str, *args: Any) -> None:
         getattr(runtime_cwd, func)(*args)
     except Exception:
         pass
+
+
+def set_external_correlation(metadata: dict[str, str] | None) -> Any:
+    """Bind approved scalar provenance for the current request context."""
+    if not metadata:
+        return _EXTERNAL_CORRELATION.set({})
+    clean: dict[str, str] = {}
+    for key, value in metadata.items():
+        if key not in _EXTERNAL_CORRELATION_FIELDS or not isinstance(value, str):
+            raise ValueError("external correlation contains unsupported fields")
+        normalized = value.strip()
+        if not normalized or len(normalized) > _EXTERNAL_CORRELATION_MAX_VALUE_LENGTH:
+            raise ValueError("external correlation values must be non-empty identifiers")
+        clean[key] = normalized
+    return _EXTERNAL_CORRELATION.set(clean)
+
+
+def reset_external_correlation(token: Any) -> None:
+    """Restore the preceding request-local correlation state."""
+    _EXTERNAL_CORRELATION.reset(token)
+
+
+def get_external_correlation() -> dict[str, str]:
+    """Return a copy of metadata-only provenance for the active request."""
+    value = _EXTERNAL_CORRELATION.get()
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def merge_external_correlation(**metadata: str) -> dict[str, str]:
+    """Merge runtime-created identifiers into the active validated context."""
+    current = get_external_correlation()
+    if not current:
+        return {}
+    for key, value in metadata.items():
+        if key not in _EXTERNAL_CORRELATION_FIELDS or not isinstance(value, str):
+            continue
+        normalized = value.strip()
+        if normalized and len(normalized) <= _EXTERNAL_CORRELATION_MAX_VALUE_LENGTH:
+            current[key] = normalized
+    _EXTERNAL_CORRELATION.set(current)
+    return dict(current)
 
 
 def set_current_session_id(session_id: str) -> None:
@@ -205,6 +262,25 @@ def declare_stateless_channel() -> None:
     See NousResearch/hermes-agent#53027 and #63142.
     """
     _SESSION_ASYNC_DELIVERY.set(False)
+
+
+def set_paperclip_agent_token(token: str):
+    """Bind a short-lived Paperclip token to the current run only."""
+    return _PAPERCLIP_AGENT_TOKEN.set(token)
+
+
+def reset_paperclip_agent_token(context_token) -> None:
+    """Remove a short-lived Paperclip token when its run finishes."""
+    _PAPERCLIP_AGENT_TOKEN.reset(context_token)
+
+
+def inject_paperclip_agent_token(env: dict) -> None:
+    """Copy the current run token into a child environment without fallback."""
+    value = _PAPERCLIP_AGENT_TOKEN.get()
+    if value is _UNSET or not value:
+        env.pop("PAPERCLIP_API_KEY", None)
+        return
+    env["PAPERCLIP_API_KEY"] = str(value)
 
 
 def async_delivery_supported() -> bool:

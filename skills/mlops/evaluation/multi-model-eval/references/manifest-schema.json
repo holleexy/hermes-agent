@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "multi-model-eval Manifest",
+  "description": "Schema for manifest.json produced by multi-model-eval runs",
+  "type": "object",
+  "required": [
+    "eval_id", "timestamp_utc", "task_type", "models", "prompt_sha256",
+    "outputs", "scores", "best_model", "eval_version"
+  ],
+  "properties": {
+    "eval_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}_[0-9]{6}_[a-z0-9-]+$",
+      "description": "YYYYMMDD_HHMMSS_task-slug"
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "task_type": {
+      "type": "string",
+      "enum": ["skill", "prompt", "general"]
+    },
+    "task_target": {
+      "type": "string",
+      "description": "skill name or prompt identifier"
+    },
+    "models": {
+      "type": "object",
+      "required": ["A", "B", "C"],
+      "properties": {
+        "A": { "$ref": "#/definitions/modelSlot" },
+        "B": { "$ref": "#/definitions/modelSlot" },
+        "C": { "$ref": "#/definitions/modelSlot" }
+      }
+    },
+    "prompt_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "outputs": {
+      "type": "object",
+      "patternProperties": {
+        "^[a-z0-9.-]+$": {
+          "type": "object",
+          "properties": {
+            "tokens": { "type": "integer", "minimum": 0 },
+            "latency_ms": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "scores": {
+      "type": "object",
+      "patternProperties": {
+        "^[a-z0-9.-]+$": {
+          "type": "object",
+          "required": ["accuracy", "coverage", "conciseness", "structure", "utility", "total"],
+          "properties": {
+            "accuracy":    { "type": "integer", "minimum": 1, "maximum": 5 },
+            "coverage":    { "type": "integer", "minimum": 1, "maximum": 5 },
+            "conciseness": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "structure":   { "type": "integer", "minimum": 1, "maximum": 5 },
+            "utility":     { "type": "integer", "minimum": 1, "maximum": 5 },
+            "total":       { "type": "integer", "minimum": 5, "maximum": 25 }
+          }
+        }
+      }
+    },
+    "best_model": {
+      "type": "string"
+    },
+    "tiebreak_reason": {
+      "type": "string",
+      "description": "Required when two or more models tie for best"
+    },
+    "eval_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    }
+  },
+  "definitions": {
+    "modelSlot": {
+      "type": "object",
+      "required": ["name", "fallback"],
+      "properties": {
+        "name": { "type": "string" },
+        "fallback": { "type": "boolean" },
+        "fallback_to": { "type": "string" }
+      }
+    }
+  }
+}

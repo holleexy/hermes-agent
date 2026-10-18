@@ -317,7 +317,7 @@ def _memory_provider_honcho(issues: list) -> None:
         reset_honcho_client()
         try:
             get_honcho_client(hcfg)
-            check_ok("Honcho connected", f"workspace={hcfg.workspace_id} mode={hcfg.recall_mode} freq={hcfg.write_frequency}")
+            check_ok("Honcho connected (relationship lens — not canonical SSOT)", f"workspace={hcfg.workspace_id} mode={hcfg.recall_mode} freq={hcfg.write_frequency}")
         except Exception as _e:
             _fail_and_issue("Honcho connection failed", str(_e), f"Honcho unreachable: {_e}", issues)
 
@@ -352,6 +352,78 @@ def _memory_provider_generic(name: str) -> None:
         check_warn(f"{name} configured but not available", "run: hermes memory status")
     else:
         check_warn(f"{name} plugin not found", "run: hermes memory setup")
+
+
+def _doctor_semantica_s1_script() -> Path | None:
+    """Resolve the hermes-cli Semantica S1 probe script (read-only)."""
+    import os
+    candidates: list[Path] = []
+    for env_name in ("HERMES_PROJECT_DIR", "HERMES_CLI_ROOT"):
+        root = os.environ.get(env_name, "").strip()
+        if root:
+            candidates.append(
+                Path(root) / ".hermes" / "scripts" / "doctor_semantica_s1.py"
+            )
+    candidates.extend(
+        [
+            Path("/opt/hermes-cli/.hermes/scripts/doctor_semantica_s1.py"),
+            Path("/opt/hermes-cli-prod/.hermes/scripts/doctor_semantica_s1.py"),
+        ]
+    )
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+@doctor_check()
+def _check_semantica_s1(should_fix: bool, f: Finding) -> None:
+    """Surface canonical Semantica S1 graph status via hermes-cli probe script."""
+    import sys
+    script = _doctor_semantica_s1_script()
+    if script is None:
+        check_warn(
+            "Semantica S1 probe script not found",
+            "(expected hermes-cli .hermes/scripts/doctor_semantica_s1.py)",
+        )
+        return
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script), "--doctor-lines"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        check_warn("Semantica S1 probe timed out")
+        return
+    except Exception as exc:
+        check_warn("Semantica S1 probe failed", str(exc))
+        return
+    if result.returncode not in (0, 1):
+        detail = (result.stderr or result.stdout or "").strip()
+        check_warn("Semantica S1 probe failed", detail)
+        return
+    emitted = False
+    for line in (result.stdout or "").splitlines():
+        parts = line.split("	", 2)
+        if len(parts) != 3:
+            continue
+        level, text, detail = parts
+        emitted = True
+        if level == "ok":
+            check_ok(text, detail)
+        elif level == "warn":
+            check_warn(text, detail)
+        elif level == "info":
+            check_info(text + (f" {detail}" if detail else ""))
+    if not emitted:
+        check_warn("Semantica S1 probe returned no output")
 
 
 @doctor_check()

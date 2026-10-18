@@ -171,6 +171,13 @@ class SessionContext:
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
+    # Task context (populated by harness-audit / triage_specifier per request)
+    ultimate_goal: str = ""
+    success_criteria: str = ""
+    assumptions: str = ""
+    risks: str = ""
+    unconfirmed: str = ""
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "source": self.source.to_dict(),
@@ -179,6 +186,11 @@ class SessionContext:
             "shared_multi_user_session": self.shared_multi_user_session,
             "session_key": self.session_key, "session_id": self.session_id,
             "created_at": _iso(self.created_at), "updated_at": _iso(self.updated_at),
+            "ultimate_goal": self.ultimate_goal,
+            "success_criteria": self.success_criteria,
+            "assumptions": self.assumptions,
+            "risks": self.risks,
+            "unconfirmed": self.unconfirmed,
         }
 
 
@@ -449,6 +461,36 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
         lines.append(f"- `\"{platform.value}\"` → Home channel ({home_name})")
 
     lines += ["", "*For explicit targeting, use `\"platform:chat_id\"` format if the user provides a specific chat ID.*"]
+
+    # Task context — only when any field is populated (avoids prompt-cache churn)
+    if (
+        context.ultimate_goal
+        or context.success_criteria
+        or context.assumptions
+        or context.risks
+        or context.unconfirmed
+    ):
+        lines.append("")
+        lines.append("## Task Context")
+        if context.ultimate_goal:
+            lines.append(
+                f"**Ultimate Goal:** {_format_untrusted_prompt_value(context.ultimate_goal)}"
+            )
+        if context.success_criteria:
+            lines.append(
+                f"**Success Criteria:** {_format_untrusted_prompt_value(context.success_criteria)}"
+            )
+        if context.assumptions:
+            lines.append(
+                f"**Assumptions:** {_format_untrusted_prompt_value(context.assumptions)}"
+            )
+        if context.risks:
+            lines.append(f"**Risks:** {_format_untrusted_prompt_value(context.risks)}")
+        if context.unconfirmed:
+            lines.append(
+                f"**Unconfirmed:** {_format_untrusted_prompt_value(context.unconfirmed)}"
+            )
+
     return "\n".join(lines)
 
 
@@ -1185,7 +1227,41 @@ def build_session_context(
         context.session_key = session_entry.session_key
         context.session_id = session_entry.session_id
         context.created_at, context.updated_at = session_entry.created_at, session_entry.updated_at
+
+    # Hydrate task-context fields from the harness-audit plugin's per-session
+    # state so the "## Task Context" block in build_session_context_prompt can
+    # render. The plugin stores context in its own JSON; this is the bridge
+    # into SessionContext. No-op when the plugin is disabled or has no state.
+    if session_entry and session_entry.session_id:
+        _hydrate_task_context(context, session_entry.session_id)
+
     return context
+
+
+def _hydrate_task_context(context: SessionContext, session_id: str) -> None:
+    """Populate SessionContext task fields from the harness-audit plugin.
+
+    Loads the plugin module only when it is enabled, so a disabled or
+    uninstalled plugin is a silent no-op (never a hard dependency).
+    """
+    try:
+        from hermes_cli.plugins import _get_enabled_plugins
+
+        enabled = _get_enabled_plugins()
+        if enabled is None or "harness-audit" not in enabled:
+            return
+        from hermes_plugins.harness_audit import get_session_context
+
+        stored = get_session_context(session_id) or {}
+    except Exception:
+        # Plugin disabled, uninstalled, or failed to load — leave fields empty.
+        return
+
+    context.ultimate_goal = stored.get("ultimate_goal", "")
+    context.success_criteria = stored.get("success_criteria", "")
+    context.assumptions = stored.get("assumptions", "")
+    context.risks = stored.get("risks", "")
+    context.unconfirmed = stored.get("unconfirmed", "")
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

@@ -187,7 +187,10 @@ class MCPServerHealthMixin:
                     return
                 else:
                     raise  # closed transport, expired session, etc. — real failure
-        await list_tools()
+        try:
+            await list_tools()
+        except asyncio.TimeoutError:
+            logger.debug("MCP server '%s': list_tools keepalive timed out", self.name)
 
     def _mark_session_proven(self) -> None:
         """Record that the session demonstrated real health (keepalive or tool-call success).

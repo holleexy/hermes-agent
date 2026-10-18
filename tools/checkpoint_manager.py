@@ -217,7 +217,7 @@ def _repair_bare_repo_dirs(store: Path) -> None:
     """Recreate ``refs/heads`` and ``branches`` after ``git gc``: gc on a bare repo with only
     packed refs can remove them, yet git 2.34+ requires them — without them ``git add -A``
     fails with "not a git repository" and every checkpoint operation silently fails."""
-    for subdir in ("refs/heads", "branches"):
+    for subdir in ("refs/heads", "branches", "objects/pack"):
         if (store / subdir).exists():
             continue
         try:
@@ -391,7 +391,7 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
         _migrate_legacy_store(base)
     if _store_has_head(store):
         return None
-    for d in (store, store / _INDEXES_DIRNAME, store / _PROJECTS_DIRNAME):
+    for d in (store, store / _INDEXES_DIRNAME, store / _PROJECTS_DIRNAME, store / "objects" / "pack"):
         d.mkdir(parents=True, exist_ok=True)
 
     # ``git init --bare`` rejects GIT_WORK_TREE, so bypass _run_git.

@@ -1718,6 +1718,38 @@ class TestHermesInternalDynamicSecrets:
         assert _is_hermes_internal_secret("GATEWAY_RELAY_DELIVERY_KEY")
         assert _is_hermes_internal_secret("GATEWAY_RELAY_SESSION_TOKEN")
 
+    def test_gateway_runtime_secrets_are_unconditionally_stripped(self):
+        """Parent-only gateway credentials never reach any child spawn path."""
+        from tools.environments.local import (
+            _ALWAYS_STRIP_KEYS,
+            _make_run_env,
+            _sanitize_subprocess_env,
+            hermes_subprocess_env,
+        )
+
+        secrets = {
+            "APPRISE_URLS": "apprise-secret",
+            "HERMES_NATIVE_CAPTURE_SECRET": "capture-secret",
+            "OMNIROUTE_API_KEY": "omniroute-secret",
+        }
+        assert set(secrets).issubset(_HERMES_PROVIDER_ENV_BLOCKLIST)
+        assert set(secrets).issubset(_ALWAYS_STRIP_KEYS)
+
+        with (
+            patch.dict(os.environ, {"PATH": "/usr/bin", **secrets}, clear=True),
+            patch(
+                "tools.env_passthrough.is_env_passthrough",
+                return_value=True,
+            ),
+        ):
+            foreground = _make_run_env({})
+            background = _sanitize_subprocess_env(dict(os.environ))
+            delegated = hermes_subprocess_env(inherit_credentials=True)
+
+        for child_env in (foreground, background, delegated):
+            assert not (set(secrets) & child_env.keys())
+            assert "/usr/bin" in child_env.get("PATH", "").split(os.pathsep)
+
     def test_predicate_allows_auxiliary_non_secrets(self):
         """AUXILIARY_*_PROVIDER / _MODEL and GATEWAY_RELAY_* routing hints are
         NOT secrets and must remain visible so tooling that reads them works."""

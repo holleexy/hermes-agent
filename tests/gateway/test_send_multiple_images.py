@@ -147,6 +147,12 @@ _ensure_discord_mock()
 
 from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
 
+# Capture the module object at the same time as the class. Another test may
+# pop + re-import this module later, so sys.modules[...] can point at a
+# different object than the collected class's __globals__; patching the
+# live sys.modules entry would silently miss.
+discord_adapter_module = sys.modules["plugins.platforms.discord.adapter"]
+
 
 class TestDiscordMultiImage:
     @pytest.fixture
@@ -159,8 +165,6 @@ class TestDiscordMultiImage:
 
     def test_url_batch_follows_safe_redirect_location_header(self, adapter, monkeypatch):
         """Redirect handling preserves aiohttp's case-insensitive Location behavior."""
-        import plugins.platforms.discord.adapter as discord_adapter
-
         public_url = "https://cdn.example.test/image.png"
         redirected_url = "https://assets.example.test/image.png"
         requested_urls = []
@@ -208,7 +212,10 @@ class TestDiscordMultiImage:
             ClientTimeout=lambda **kwargs: kwargs,
         )
         monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
-        monkeypatch.setattr(discord_adapter, "is_safe_url", lambda url: True)
+        # Patch the module object captured at collection time, NOT the live
+        # sys.modules entry: test_discord_imports may re-import this module,
+        # but the collected class's __globals__ still point at the original.
+        monkeypatch.setattr(discord_adapter_module, "is_safe_url", lambda url: True)
 
         mock_channel = MagicMock()
         mock_channel.send = AsyncMock(return_value=MagicMock(id=1))
@@ -221,8 +228,6 @@ class TestDiscordMultiImage:
         mock_channel.send.assert_awaited_once()
 
     def test_send_image_blocks_private_redirect_before_send(self, adapter, monkeypatch):
-        import plugins.platforms.discord.adapter as discord_adapter
-
         public_url = "https://cdn.example.test/image.png"
         private_url = "http://169.254.169.254/latest/meta-data/"
 
@@ -256,7 +261,7 @@ class TestDiscordMultiImage:
         )
         monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
         monkeypatch.setattr(
-            discord_adapter,
+            discord_adapter_module,
             "is_safe_url",
             lambda url: not str(url).startswith("http://169.254.169.254"),
         )

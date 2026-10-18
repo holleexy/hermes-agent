@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional
 from agent.memory_manager import sanitize_context
 from agent.memory_provider import MemoryProvider, is_trivial_prompt
 from plugins.memory.honcho.client import spawn_context_thread
+from plugins.memory.honcho import cognee_personal
 from plugins.memory.honcho.dialectic import DialecticMixin
 from plugins.memory.honcho.tool_schemas import ALL_TOOL_SCHEMAS
 from tools.registry import tool_error
@@ -616,6 +617,15 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
             return
 
         def _sync():
+            if cognee_personal.cutover_active():
+                sid = session_id or self._session_key or ""
+                for index, chunk in enumerate(self._chunk_message(clean_user_content, msg_limit)):
+                    cognee_personal.remember(
+                        chunk, kind="message", peer="user", source_id=f"{sid}:user:{index}")
+                for index, chunk in enumerate(self._chunk_message(clean_assistant_content, msg_limit)):
+                    cognee_personal.remember(
+                        chunk, kind="message", peer="ai", source_id=f"{sid}:ai:{index}")
+                return
             session = self._manager.get_or_create(self._session_key)
             for role, content in (("user", clean_user_content), ("assistant", clean_assistant_content)):
                 for chunk in self._chunk_message(content, msg_limit) if content else ():
@@ -649,8 +659,12 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
             return
         if not self._writes_enabled() or not self._ready_or_kick_init():
             return
-        self._memwrite_thread = self._spawn_write(lambda: self._manager.create_conclusion(self._session_key, content),
-                                                  "honcho-memwrite", "Honcho memory mirror failed: %s")
+        def _write():
+            if cognee_personal.cutover_active():
+                cognee_personal.remember(content, kind="conclusion", peer="user")
+            else:
+                self._manager.create_conclusion(self._session_key, content)
+        self._memwrite_thread = self._spawn_write(_write, "honcho-memwrite", "Honcho memory mirror failed: %s")
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         """Flush all pending messages to Honcho on session end."""
@@ -710,7 +724,10 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
         if not (query := (args.get("query") or "").strip()):
             return tool_error("Missing required parameter: query")
         max_tokens = min(int(args.get("max_tokens", 800)), 2000)
-        result = self._manager.search_context(self._session_key, query, max_tokens=max_tokens, peer=args.get("peer", "user"))
+        if cognee_personal.cutover_active():
+            result = "\n\n".join(cognee_personal.search(query, limit=max(3, min(20, max_tokens // 100))))
+        else:
+            result = self._manager.search_context(self._session_key, query, max_tokens=max_tokens, peer=args.get("peer", "user"))
         return json.dumps({"result": result or "No relevant context found."})
 
     def _tool_reasoning(self, args: dict) -> str:
@@ -721,8 +738,10 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
         try:
             # Explicit reasoning bypasses the automatic-injection cap, and surfaces
             # timeouts/server errors as errors rather than an indistinguishable "no result".
+            evidence = "\n".join(cognee_personal.search(query, limit=10)) if cognee_personal.cutover_active() else ""
+            grounded = f"{query}\n\nCognee personal-memory evidence:\n{evidence}" if evidence else query
             result = self._manager.dialectic_query(
-                self._session_key, query, reasoning_level=args.get("reasoning_level"),
+                self._session_key, grounded, reasoning_level=args.get("reasoning_level"),
                 peer=args.get("peer", "user"), apply_injection_cap=False, raise_errors=True,
             )
         except HonchoAuthError:
@@ -762,14 +781,20 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
             return tool_error("query is only valid when list is true.")
 
         if list_mode:
+            if cognee_personal.cutover_active():
+                return json.dumps({"conclusions": cognee_personal.search(query or f"facts about {peer}", limit=25)})
             return json.dumps({"conclusions": self._manager.list_conclusions(self._session_key, query=query or None, peer=peer)})
         if delete_id:
+            if cognee_personal.cutover_active():
+                return tool_error("Cognee deletion by Honcho conclusion ID is unavailable; use the migration manifest data ID.")
             if self._manager.delete_conclusion(self._session_key, delete_id, peer=peer):
                 return json.dumps({"result": f"Conclusion {delete_id} deleted."})
             return tool_error(f"Failed to delete conclusion {delete_id}.")
-        if self._manager.create_conclusion(self._session_key, conclusion, peer=peer):
-            return json.dumps({"result": f"Conclusion saved for {peer}: {conclusion}"})
-        return tool_error("Failed to save conclusion.")
+        if cognee_personal.cutover_active():
+            cognee_personal.remember(conclusion, kind="conclusion", peer=peer)
+        elif not self._manager.create_conclusion(self._session_key, conclusion, peer=peer):
+            return tool_error("Failed to save conclusion.")
+        return json.dumps({"result": f"Conclusion saved for {peer}: {conclusion}"})
 
     _TOOL_HANDLERS = {
         "honcho_profile": _tool_profile,

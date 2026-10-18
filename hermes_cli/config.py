@@ -916,16 +916,29 @@ def _is_env_config_key(key: str) -> bool:
         or key_upper.startswith('TERMINAL_SSH'))
 
 
-def _format_config_get_value(value, *, as_json: bool) -> str:
-    """Format a config value for command-line output."""
+def _format_config_get_value(value, *, as_json: bool, secret_key: bool = False) -> str:
+    """Format a config value for command-line output.
+
+    ``secret_key`` signals that the resolved value is the direct child of a
+    credential-shaped key name (e.g. ``platforms.webhook.extra.routes.native-capture.secret``).
+    In that case the scalar value is masked via :func:`redact_config_value` so
+    ``hermes config get`` never prints a raw secret.  Dict/list values are
+    always passed through :func:`redact_config_value` to mask nested
+    credential-shaped keys before serialization.
+    """
     if as_json:
+        if isinstance(value, (dict, list)):
+            value = redact_config_value(value)
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
         return "null"
     if isinstance(value, (dict, list)):
-        return yaml.safe_dump(value, sort_keys=False).rstrip()
+        return yaml.safe_dump(redact_config_value(value), sort_keys=False).rstrip()
+    if secret_key and isinstance(value, str) and value:
+        from agent.redact import mask_secret
+        return mask_secret(value)
     return str(value)
 
 
@@ -3486,7 +3499,22 @@ def set_config_value(key: str, value: str, force: bool = False):
 
 
 def get_config_value(key: str, *, as_json: bool = False):
-    """Print a resolved configuration value."""
+    """Print a resolved configuration value.
+
+    Credential-shaped key names (the last segment matches
+    :data:`_SECRET_CONFIG_KEYS` case-insensitively, or the key is an env-key
+    ending in ``_SECRET`` / ``_TOKEN`` / ``_API_KEY``) are masked so diagnostic
+    output never prints a raw secret value.  Dict/list values are always
+    redacted structurally via :func:`redact_config_value`.
+    """
+    _last_segment = key.rsplit(".", 1)[-1]
+    _is_secret = (
+        _last_segment.lower() in _SECRET_CONFIG_KEYS
+        or _is_env_config_key(key) and (
+            key.upper().endswith(("_SECRET", "_TOKEN", "_API_KEY", "_PASSWORD"))
+        )
+    )
+
     if _is_env_config_key(key):
         env_value = get_env_value(key.upper())
         value = _MISSING if env_value is None else env_value
@@ -3499,7 +3527,7 @@ def get_config_value(key: str, *, as_json: bool = False):
     if value is _MISSING:
         _exit_invalid(f"Config key not set: {key}")
 
-    print(_format_config_get_value(value, as_json=as_json))
+    print(_format_config_get_value(value, as_json=as_json, secret_key=_is_secret))
 
 
 def unset_config_value(key: str):

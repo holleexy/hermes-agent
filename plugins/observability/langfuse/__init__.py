@@ -507,10 +507,20 @@ def _usage_and_cost(response: Any, *, provider: str, model: str, base_url: str, 
         return {}, {}
 
 
+def _external_correlation() -> dict[str, str]:
+    try:
+        from gateway.session_context import get_external_correlation
+        return get_external_correlation()
+    except Exception:
+        return {}
+
+
 def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform: str, provider: str, model: str,
                       api_mode: str, messages: Any, client: Langfuse,
                       turn_id: str = "", api_request_id: str = "") -> TraceState:
-    trace_id = client.create_trace_id(seed=f"{session_id or 'sessionless'}::{task_id or task_key}")
+    external = _external_correlation()
+    seed = external.get("company_brain_correlation_id") or f"{session_id or 'sessionless'}::{task_id or task_key}"
+    trace_id = client.create_trace_id(seed=seed)
     last_user = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"), None) \
         if isinstance(messages, list) else None
     trace_input = None if last_user is None else {"role": "user", "content": _capture_content(last_user.get("content"))}
@@ -541,6 +551,11 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     with _failsafe("update_trace(input)"):  # SDK v3 uses update_trace()
         root_span.update_trace(input=trace_input)
 
+    try:
+        from gateway.session_context import merge_external_correlation
+        merge_external_correlation(langfuse_trace_id=trace_id)
+    except Exception:
+        pass
     _debug(f"started trace {trace_id} for {task_key}")
     return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span)
 
@@ -796,6 +811,25 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
 
     if output.get("tool_calls"):
         state.turn_tool_calls.extend(output["tool_calls"])
+
+    request_id = response.get("model_request_id") if isinstance(response, dict) else None
+    if isinstance(request_id, str) and request_id.strip():
+        try:
+            from gateway.session_context import merge_external_correlation
+            metadata = {"model_request_id": request_id}
+            provider_path = response.get("omniroute_provider_path")
+            if isinstance(provider_path, str) and provider_path.strip():
+                metadata["omniroute_provider_path"] = provider_path
+            merged = merge_external_correlation(**metadata)
+            if merged:
+                trace_metadata = _external_correlation()
+                trace_metadata.update(metadata)
+                try:
+                    state.root_span.update(metadata=trace_metadata)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     # post_api_request's ``response`` is a sanitized dict with no ``.usage``;
     # gate on the attribute so the usage-dict fallback is actually reached.

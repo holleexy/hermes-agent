@@ -74,6 +74,7 @@ def _build_provider_env_blocklist() -> frozenset:
     # inference credential — Claude subscription auth is not a working Hermes provider path. It arrives via
     # the registry loop above (anthropic api_key_env_vars), so remove it explicitly. See #55878.
     blocked.discard("CLAUDE_CODE_OAUTH_TOKEN")
+    blocked.update({"APPRISE_URLS", "HERMES_NATIVE_CAPTURE_SECRET", "OMNIROUTE_API_KEY"})
     # BUZZ_* is deliberately NOT discarded here, even for Buzz-managed agents (BUZZ_MANAGED_AGENT set by the
     # buzz-acp harness). See #76243, #78026, #78065, #78511.
     return frozenset(blocked)
@@ -176,6 +177,8 @@ def _is_hermes_internal_secret(key: str) -> bool:
     auth; non-secret routing hints stay visible). Stripped on every spawn path
     regardless of env_passthrough registration or ``inherit_credentials``."""
     upper = key.upper()
+    if upper in {"APPRISE_URLS", "HERMES_NATIVE_CAPTURE_SECRET", "OMNIROUTE_API_KEY"}:
+        return True
     if upper.startswith("AUXILIARY_") and upper.endswith(("_API_KEY", "_BASE_URL")):
         return True
     return upper.startswith("GATEWAY_RELAY_") and upper.endswith(("_SECRET", "_KEY", "_TOKEN"))
@@ -210,4 +213,5 @@ _ALWAYS_STRIP_KEYS: frozenset[str] = frozenset({
     "HASS_TOKEN", "EMAIL_PASSWORD", "HERMES_DASHBOARD_SESSION_TOKEN",
     # Remote-compute / infrastructure secrets
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY",
+    "APPRISE_URLS", "HERMES_NATIVE_CAPTURE_SECRET", "OMNIROUTE_API_KEY",
 })

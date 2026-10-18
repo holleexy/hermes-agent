@@ -157,12 +157,22 @@ def _run_installer(tool: str, pkg: str, cmd: list, *, timeout: int, env: Optiona
     return True
 
 
+def _relative_symlink(link: Path, target: Path) -> None:
+    """Symlink ``link`` -> ``target`` using a path relative to ``link.parent``.
+
+    Absolute symlinks break when ``HERMES_HOME`` moves between checkouts
+    (e.g. owner repo vs ``.worktrees/deploy-main``).  Relative links stay
+    valid as long as the ``lsp/`` tree moves together.
+    """
+    link.symlink_to(os.path.relpath(target, start=link.parent))
+
+
 def _link_into_bin(target: Path) -> str:
     """Symlink (or copy, where symlinks fail) ``target`` into ``lsp/bin/`` and return the path to use."""
     link = hermes_lsp_bin_dir() / target.name
     if not link.exists():
         try:
-            link.symlink_to(target)
+            _relative_symlink(link, target)
         except (OSError, NotImplementedError):
             # Symlinks fail on some Windows setups — copy instead.
             try:

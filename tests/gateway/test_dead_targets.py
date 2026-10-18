@@ -30,10 +30,18 @@ class ForbiddenThenOkAdapter:
         return {"success": True}
 
 
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
+
 class TransientFailAdapter:
     async def send(self, chat_id, content, metadata=None):
         raise RuntimeError("httpx.ReadTimeout: connection timed out")
 
+
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
 
 @pytest.fixture
 def isolate(tmp_path, monkeypatch):
@@ -120,6 +128,10 @@ class RaisingAdapter:
         self.calls.append(chat_id)
         raise RuntimeError(self.message)
 
+
+
+    async def _send_with_retry(self, chat_id, content, metadata=None):
+        return await self.send(chat_id, content, metadata=metadata)
 
 _SUBCHAT_NOT_FOUND_MESSAGES = [
     "Bad Request: message thread not found",

@@ -415,6 +415,26 @@ _OVERFLOW_AS_5XX_RULES = (
     (_CONTEXT_OVERFLOW_PATTERNS, _V_CONTEXT_OVERFLOW),
 )
 
+# OmniRoute (and similar local gateways) reject structurally heavy concurrent
+# chat bodies with 503 chat_admission_busy / structure_limit. Same status as
+# provider overload, but model fallback on the *same* proxy only multiplies
+# pressure. Mark via error_context so the retry loop waits instead of swapping.
+_ADMISSION_CAPACITY_PATTERNS = (
+    "chat_admission_busy",
+    "chat admission capacity",
+    "admission capacity",
+    "structure_limit",
+    "structurally heavy chat",
+    "structurally heavy",
+)
+_V_ADMISSION_CAPACITY = _v(
+    _R.overloaded, retryable=True, should_fallback=False,
+    error_context={"admission_capacity": True},
+)
+_ADMISSION_CAPACITY_RULES = (
+    (_ADMISSION_CAPACITY_PATTERNS, _V_ADMISSION_CAPACITY),
+)
+
 # 404: Nous API surfaces credit depletion as a paid model vanishing from the
 # Free Tier (billing, not missing model); policy block before model_not_found.
 _404_RULES = (
@@ -775,7 +795,7 @@ _STATUS_HANDLERS: Dict[int, Callable[[_Ctx], Verdict]] = {
     403: _status_403, 404: _status_404, 408: lambda c: _V_TIMEOUT, 413: lambda c: _V_PAYLOAD_TOO_LARGE,
     422: lambda c: _first_match(c.msg, _IMAGE_TOOL_RULES) or _V_FORMAT_ERROR,
     429: _status_429, 500: _status_5xx, 502: _status_5xx,
-    503: lambda c: _first_match(c.msg, _OVERFLOW_AS_5XX_RULES) or _V_OVERLOADED,
+    503: lambda c: _first_match(c.msg, _OVERFLOW_AS_5XX_RULES) or _first_match(c.msg, _ADMISSION_CAPACITY_RULES) or _V_OVERLOADED,
     529: lambda c: _first_match(c.msg, _OVERFLOW_AS_5XX_RULES) or _V_OVERLOADED,
 }
 

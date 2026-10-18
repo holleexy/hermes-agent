@@ -464,6 +464,32 @@ class TestClassifyApiError:
         result = classify_api_error(e)
         assert result.reason == FailoverReason.overloaded
 
+    def test_503_omniroute_admission_capacity_no_fallback(self):
+        """Local gateway heavy-admission 503 must not request model fallback.
+
+        Same-proxy fallback multiplies pressure on the single heavy slot and
+        is what floods Discord with Provider unreachable / Primary failed lines.
+        """
+        e = MockAPIError(
+            "Error code: 503 - Structurally heavy chat request capacity is busy; "
+            "retry shortly. code=chat_admission_busy reason=structure_limit",
+            status_code=503,
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.overloaded
+        assert result.retryable is True
+        assert result.should_fallback is False
+        assert result.error_context.get("admission_capacity") is True
+
+    def test_503_chat_admission_busy_message_variant(self):
+        e = MockAPIError(
+            "HTTP 503: Chat admission capacity is temporarily unavailable. Retry shortly.",
+            status_code=503,
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.overloaded
+        assert result.should_fallback is False
+        assert result.error_context.get("admission_capacity") is True
 
     def test_408_request_timeout_is_retryable_timeout(self):
         """HTTP 408 Request Timeout is a transient timing failure the server

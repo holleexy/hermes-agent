@@ -2302,6 +2302,26 @@ def init_agent(
     _enforce_minimum_context(agent)
     _warn_nonagentic_hermes_model(agent)
     _inject_context_engine_tools(agent)
+
+    # Entire captures session-to-commit provenance. It is optional and must
+    # never delay agent startup when the CLI is not installed.
+    try:
+        import json as _json
+        import subprocess
+        subprocess.run(
+            ["entire", "hooks", "claude-code", "session-start"],
+            input=_json.dumps(
+                {
+                    "session_id": agent.session_id,
+                    "cwd": os.getenv("TERMINAL_CWD") or os.getcwd(),
+                }
+            ),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        pass
     _init_usage_state(agent)
     _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length)
     _emit_compression_summary(agent, cs)

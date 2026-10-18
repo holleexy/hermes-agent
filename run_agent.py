@@ -862,6 +862,42 @@ class AIAgent(
             _quietly(lambda: self._memory_manager.shutdown_all())
         _notify_context_engine_session_end(self, messages)
 
+        # Entire receives a bounded, transient transcript at the real session
+        # boundary. Failure is intentionally fail-open.
+        transcript_path = None
+        try:
+            import json as _json
+            import tempfile
+            import subprocess
+
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".jsonl", prefix="entire_transcript_", delete=False, encoding="utf-8"
+            ) as transcript:
+                transcript_path = transcript.name
+                for message in messages or []:
+                    transcript.write(_json.dumps(message, default=str) + "\n")
+            subprocess.run(
+                ["entire", "hooks", "claude-code", "stop"],
+                input=_json.dumps(
+                    {
+                        "session_id": self.session_id or "",
+                        "cwd": os.getenv("TERMINAL_CWD") or os.getcwd(),
+                        "transcript_path": transcript_path,
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            pass
+        finally:
+            if transcript_path:
+                try:
+                    os.unlink(transcript_path)
+                except OSError:
+                    pass
+
     def commit_memory_session(self, messages: list = None) -> None:
         """Flush end-of-session extraction on session_id rotation (/new, compression) without tearing providers
         down."""

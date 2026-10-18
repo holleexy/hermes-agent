@@ -1,0 +1,69 @@
+{# synthesis.md.j2 — multi-model-eval synthesis report template #}
+
+# 合成レポート: {{ task_target }}
+
+- **eval_id**: {{ eval_id }}
+- **timestamp_utc**: {{ timestamp_utc }}
+- **task_type**: {{ task_type }}
+
+## 最良モデル
+
+**{{ best_model }}**（合計スコア {{ scores[best_model].total }}/25）
+
+タイブレーク理由: {{ tiebreak_reason|default("合計スコア単独トップ") }}
+
+## 横並び比較表
+
+| 次元 | {{ model_a.name }} | {{ model_b.name }} | {{ model_c.name }} |
+|---|---|---|---|
+| 正確性 | {{ scores[model_a.name].accuracy }} | {{ scores[model_b.name].accuracy }} | {{ scores[model_c.name].accuracy }} |
+| 網羅性 | {{ scores[model_a.name].coverage }} | {{ scores[model_b.name].coverage }} | {{ scores[model_c.name].coverage }} |
+| 簡潔さ | {{ scores[model_a.name].conciseness }} | {{ scores[model_b.name].conciseness }} | {{ scores[model_c.name].conciseness }} |
+| 構造化 | {{ scores[model_a.name].structure }} | {{ scores[model_b.name].structure }} | {{ scores[model_c.name].structure }} |
+| 実用性 | {{ scores[model_a.name].utility }} | {{ scores[model_b.name].utility }} | {{ scores[model_c.name].utility }} |
+| **合計** | **{{ scores[model_a.name].total }}** | **{{ scores[model_b.name].total }}** | **{{ scores[model_c.name].total }}** |
+
+## 各モデル出力要約
+
+### {{ model_a.name }}
+
+```
+{{ model_a.raw_excerpt }}
+```
+
+### {{ model_b.name }}
+
+```
+{{ model_b.raw_excerpt }}
+```
+
+### {{ model_c.name }}
+
+```
+{{ model_c.raw_excerpt }}
+```
+
+## 次元別深掘り
+
+### 正確性の差
+{{ dimension_accuray_analysis|default("人間レビュー待ち") }}
+
+### 網羅性の差
+{{ dimension_coverage_analysis|default("人間レビュー待ち") }}
+
+### 簡潔さの差
+{{ dimension_conciseness_analysis|default("人間レビュー待ち") }}
+
+### 構造化の差
+{{ dimension_structure_analysis|default("人間レビュー待ち") }}
+
+### 実用性の差
+{{ dimension_utility_analysis|default("人間レビュー待ち") }}
+
+## 改善提案
+
+{{ improvement_suggestions|default("writer プロファイルによる最終レビュー後に記載") }}
+
+## 即 action 可能なパッチ（skill 対象時）
+
+`improvement.patch` が同ディレクトリに生成されている場合は適用可能。

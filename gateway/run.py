@@ -382,7 +382,14 @@ _GATEWAY_AUTH_ERROR_RE = re.compile(
     re.IGNORECASE)
 
 _GATEWAY_RATE_LIMIT_RE = re.compile(
-    r"(rate\s+limit|rate-limited|\b429\b|quota|usage\s+limit)", re.IGNORECASE)
+    r"("
+    r"rate\s+limit|rate-limited|\b429\b|quota|usage\s+limit"
+    r"|chat[_\s-]?admission"
+    r"|admission\s+capacity"
+    r"|capacity\s+is\s+(?:temporarily\s+)?(?:unavailable|busy)"
+    r"|structurally\s+heavy\s+chat"
+    r"|structure_limit"
+    r")", re.IGNORECASE)
 
 # Connection-failure markers: the first 8 also anchor the provider-failure envelope shape below.
 _CONNECTION_ERROR_MARKERS = (
@@ -613,6 +620,15 @@ _PROVIDER_ERROR_REPLIES = (
 
 def _gateway_provider_error_reply(text: str) -> str:
     """Map raw provider/API errors to a short user-safe Telegram reply."""
+    if _GATEWAY_RATE_LIMIT_RE.search(text) and re.search(
+        r"chat[_\s-]?admission|admission\s+capacity|structure_limit|"
+        r"structurally\s+heavy|capacity\s+is\s+(?:temporarily\s+)?(?:unavailable|busy)",
+        text, re.IGNORECASE,
+    ):
+        return (
+            "⏱️ The model gateway is at capacity for this request (often a "
+            "very large conversation). Wait a moment and try again, or run "
+            "/compress or /reset if the thread is long.")
     for pattern, reply in _PROVIDER_ERROR_REPLIES:
         if pattern.search(text):
             return reply

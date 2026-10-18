@@ -326,6 +326,43 @@ class TestStartRun:
 class TestRunStatus:
 
     @pytest.mark.asyncio
+    async def test_completion_preserves_external_correlation(self, adapter):
+        app = _create_runs_app(adapter)
+        requested = {
+            "paperclip_issue_id": "issue-skii",
+            "paperclip_run_id": "run-skii",
+            "company_brain_correlation_id": "correlation-skii",
+        }
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "done"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                response = await cli.post(
+                    "/v1/runs",
+                    json={
+                        "input": "hello",
+                        "metadata": {"external_correlation": requested},
+                    },
+                )
+                assert response.status == 202
+                run_id = (await response.json())["run_id"]
+
+                for _ in range(20):
+                    status_response = await cli.get(f"/v1/runs/{run_id}")
+                    status = await status_response.json()
+                    if status["status"] in {"completed", "failed"}:
+                        break
+                    await asyncio.sleep(0.05)
+
+        assert status["status"] == "completed"
+        assert status["correlation"] == requested
+
+    @pytest.mark.asyncio
     async def test_status_reflects_explicit_session_id(self, adapter):
         app = _create_runs_app(adapter)
         async with TestClient(TestServer(app)) as cli:

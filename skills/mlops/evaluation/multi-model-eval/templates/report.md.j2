@@ -1,0 +1,34 @@
+{# report.md.j2 — multi-model-eval individual report template #}
+
+# {{ model_name }} 評価レポート
+
+## タスク
+
+```
+{{ prompt_excerpt }}
+```
+
+## 生出力（冒頭 500 文字）
+
+```
+{{ raw_excerpt }}
+```
+
+## 採点表
+
+| 次元 | スコア | 自動判定根拠 | コメント |
+|---|---|---|---|
+| 正確性 | {{ scores.accuracy }} | {{ auto_basis.accuracy|default("人間レビュー待ち") }} | {{ comments.accuracy|default("") }} |
+| 網羅性 | {{ scores.coverage }} | {{ auto_basis.coverage|default("キーワード一致率ベース") }} | {{ comments.coverage|default("") }} |
+| 簡潔さ | {{ scores.conciseness }} | {{ auto_basis.conciseness|default("出力長ヒューリスティクス") }} | {{ comments.conciseness|default("") }} |
+| 構造化 | {{ scores.structure }} | {{ auto_basis.structure|default("見出し/リスト/表カウント") }} | {{ comments.structure|default("") }} |
+| 実用性 | {{ scores.utility }} | {{ auto_basis.utility|default("人間レビュー待ち") }} | {{ comments.utility|default("") }} |
+
+## 合計: {{ scores.total }}/25
+## 判定: {{ verdict|default("要人間レビュー") }}
+
+## メタデータ
+
+- **tokens**: {{ metadata.tokens|default("N/A") }}
+- **latency_ms**: {{ metadata.latency_ms|default("N/A") }}
+- **fallback**: {{ metadata.fallback|default("false") }}

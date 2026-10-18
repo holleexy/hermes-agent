@@ -215,6 +215,76 @@ class TestTraceScopeKey:
         assert "turn:turn-a" in key_a
         assert "turn:turn-b" in key_b
 
+    def test_trace_key_scopes_by_api_request_id_when_turn_missing(self):
+        plugin = self._fresh_plugin()
+
+        key_a = plugin._trace_key("task-1", "session-1", api_request_id="req-a")
+        key_b = plugin._trace_key("task-1", "session-1", api_request_id="req-b")
+
+        assert key_a != key_b
+        assert "api:req-a" in key_a
+        assert "api:req-b" in key_b
+
+    def test_trace_key_keeps_legacy_shape_without_turn_or_api_id(self):
+        plugin = self._fresh_plugin()
+        assert plugin._trace_key("task-1", "session-1") == "task-1"
+
+    def test_post_llm_projects_safe_provider_request_ids_to_root_metadata(self, monkeypatch):
+        plugin = self._fresh_plugin()
+
+        class _Root:
+            def __init__(self):
+                self.updates = []
+
+            def update(self, **kwargs):
+                self.updates.append(kwargs)
+
+        root = _Root()
+        class _Generation:
+            def update(self, **kwargs):
+                pass
+
+            def end(self, **kwargs):
+                pass
+
+        generation = _Generation()
+        state = plugin.TraceState(trace_id="trace-1", root_ctx=None, root_span=root)
+        state.generations["1"] = generation
+        plugin._TRACE_STATE["task-1"] = state
+        monkeypatch.setattr(plugin, "_get_langfuse", lambda: object())
+        monkeypatch.setattr(plugin, "_end_observation", lambda *args, **kwargs: None)
+        monkeypatch.setattr(plugin, "_finish_trace", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            "gateway.session_context.get_external_correlation",
+            lambda: {"paperclip_run_id": "pc-run-1"},
+        )
+        merged = []
+        monkeypatch.setattr(
+            "gateway.session_context.merge_external_correlation",
+            lambda **kwargs: merged.append(kwargs) or {"paperclip_run_id": "pc-run-1", **kwargs},
+        )
+
+        plugin.on_post_llm_call(
+            task_id="task-1",
+            session_id="session-1",
+            api_call_count=1,
+            response={
+                "model_request_id": "omni-request-1",
+                "omniroute_provider_path": "custom:omniroute:http://127.0.0.1:20128/v1",
+            },
+            assistant_response="done",
+        )
+
+        assert merged == [{
+            "model_request_id": "omni-request-1",
+            "omniroute_provider_path": "custom:omniroute:http://127.0.0.1:20128/v1",
+        }]
+        assert root.updates == [{"metadata": {
+            "paperclip_run_id": "pc-run-1",
+            "model_request_id": "omni-request-1",
+            "omniroute_provider_path": "custom:omniroute:http://127.0.0.1:20128/v1",
+        }}]
+
 
 # ---------------------------------------------------------------------------
 # End-to-end collision regression: two turns of ONE gateway session must not

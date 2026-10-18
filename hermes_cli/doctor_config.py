@@ -12,9 +12,15 @@ from hermes_cli.doctor_report import (
 
 
 def _has_provider_env_config(content: str) -> bool:
-    """Return True when ~/.hermes/.env contains provider auth/base URL settings."""
+    """Return True when ~/.hermes/.env contains provider auth/base URL settings,
+    OR when provider env vars are already set in os.environ (e.g. via sops exec-env).
+    """
     from hermes_cli.doctor import _PROVIDER_ENV_HINTS
-    return any(key in content for key in _PROVIDER_ENV_HINTS)
+    # Check .env file content
+    if any(key in content for key in _PROVIDER_ENV_HINTS):
+        return True
+    # Check already-loaded environment variables (e.g. sops exec-env)
+    return any(os.environ.get(key, "").strip() for key in _PROVIDER_ENV_HINTS if key in os.environ)
 
 
 # Legacy config keys still read for back-compat: warn-only with the modern replacement, never auto-migrated

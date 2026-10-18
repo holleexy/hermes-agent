@@ -846,8 +846,9 @@ def _read_referenced_script(
 def _sanitize_remote_script_text(
     text: Optional[str], *, max_bytes: Optional[int] = None
 ) -> tuple[Optional[str], bool]:
-    """Apply the local-read contract to text from an untrusted ``read_remote_script`` callback: NUL
-    means binary (nothing to scan, checked first); oversized fails closed. Size compares re-encoded
+    """Apply the local-read contract to text from an untrusted ``read_remote_script`` callback:
+    compiled-binary magic is nothing to scan; oversized fails closed; embedded NULs are stripped
+    so a padded text script is still scanned (bash executes past them). Size compares re-encoded
     *bytes* (matching the ``head -c`` wire bound): a >1 MiB multibyte file truncated at the byte cap
     decodes to fewer chars, and a char count would scan instead of failing.
 
@@ -856,13 +857,22 @@ def _sanitize_remote_script_text(
     inside each callback so the guarantee holds for every callback, not just the ones we hardened. See
     #76762, #77703.
     """
-    if not text or "\x00" in text:
+    if not text:
+        return None, False
+    raw = text.encode("utf-8", errors="replace")
+    if _has_binary_magic(raw):
         return None, False
     byte_limit = _capped_read_limit(max_bytes)
+    # Size BEFORE NUL stripping: stripping shrinks the buffer and would let an oversized
+    # payload slip under the threshold past this fail-closed branch.
     if len(text) > byte_limit:
         return None, True  # chars <= bytes: over the cap without encoding
-    if len(text.encode("utf-8", errors="replace")) > byte_limit:
+    if len(raw) > byte_limit:
         return None, True
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+        if not text:
+            return None, False
     return text, False
 
 
@@ -918,21 +928,28 @@ def _contains_unsafe_gateway_action(
         script_text, unsafe = _read_referenced_script(script_path, max_bytes=budget.bytes_remaining)
         if unsafe:
             return True
-        if script_text is None and read_remote_script is not None:
-            # Local path missing; the remote backend's output crosses the same trust boundary as a
-            # local read — sanitize identically (binary skip + size fail-closed).
+        texts_to_scan: list[str] = []
+        if script_text:
+            texts_to_scan.append(script_text)
+        if read_remote_script is not None:
+            # Scan remotes even when a local file exists: the remote backend is the
+            # actual execution context, and a colliding local path must not suppress it.
             if not budget.charge_remote_read():
                 return _budget_exhausted("remote reads", depth)
-            script_text, unsafe = _sanitize_remote_script_text(
+            remote_text, remote_unsafe = _sanitize_remote_script_text(
                 read_remote_script(str(script_path)), max_bytes=budget.bytes_remaining
             )
-            if unsafe:
+            if remote_unsafe:
                 return True
-        if not script_text:
+            if remote_text:
+                texts_to_scan.append(remote_text)
+        if not texts_to_scan:
             continue
         # Relative references inside a script resolve against that script's directory, not the cwd.
-        if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd):
-            return True
+        script_dir = _resolve_script_directory(str(resolved)) or cwd
+        for text in texts_to_scan:
+            if recurse(text, script_dir):
+                return True
     return False
 
 

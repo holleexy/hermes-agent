@@ -1093,6 +1093,12 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # Discord's edit rate limit (~1 edit per stream tick for the rest of a long reply). Mirrors the
         # Telegram #58563 fix.
         self._last_overflow_preview: Dict[tuple, str] = {}
+        # send_or_update_status() bookkeeping:
+        # {(chat_id, status_key, thread_id) -> (bot_message_id, thread_id)}.
+        # A cached thread_id of None means the message lives in the parent channel.
+        self._status_message_ids: Dict[tuple, Tuple[str, Optional[str]]] = {}
+        self._status_locks: Dict[tuple, asyncio.Lock] = {}
+        self._status_lock_users: Dict[tuple, int] = {}
         self._warned_fail_closed_default = False
 
     def _config_value(self, key: str, default: Any, *, env_key: Optional[str] = None) -> Any:
@@ -2810,6 +2816,74 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         kept.append(notice)
         return kept
 
+    async def send_or_update_status(
+        self,
+        chat_id: str,
+        status_key: str,
+        content: str,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        effective_thread = (
+            str(metadata.get("thread_id"))
+            if metadata and metadata.get("thread_id")
+            else ""
+        )
+        key = (str(chat_id), str(status_key), effective_thread)
+        lock = self._status_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._status_locks[key] = lock
+        self._status_lock_users[key] = self._status_lock_users.get(key, 0) + 1
+
+        acquired = False
+        try:
+            await lock.acquire()
+            acquired = True
+
+            cached = self._status_message_ids.get(key)
+            if cached is not None:
+                cached_message_id, cached_thread = cached
+                edit_metadata = dict(metadata) if metadata else {}
+                if cached_thread is not None and not edit_metadata.get("thread_id"):
+                    edit_metadata["thread_id"] = cached_thread
+                result = await self.edit_message(
+                    chat_id,
+                    cached_message_id,
+                    content,
+                    finalize=True,
+                    metadata=edit_metadata,
+                )
+                if result.success:
+                    self._status_message_ids[key] = (
+                        str(result.message_id or cached_message_id),
+                        cached_thread,
+                    )
+                    return result
+                self._status_message_ids.pop(key, None)
+            result = await self.send(chat_id, content, metadata=metadata)
+            if result.success and result.message_id:
+                new_thread = (
+                    str(result.raw_response.get("thread_id"))
+                    if isinstance(result.raw_response, dict)
+                    and result.raw_response.get("thread_id")
+                    else ""
+                )
+                self._status_message_ids[key] = (
+                    str(result.message_id),
+                    new_thread or (effective_thread or None),
+                )
+            return result
+        finally:
+            remaining = self._status_lock_users[key] - 1
+            if remaining:
+                self._status_lock_users[key] = remaining
+            else:
+                self._status_lock_users.pop(key, None)
+                self._status_locks.pop(key, None)
+            if acquired:
+                lock.release()
+
     async def send(
         self,
         chat_id: str,
@@ -3005,7 +3079,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
         try:
-            channel = await self._resolve_channel(chat_id)
+            channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
             msg = channel.get_partial_message(int(message_id))
             formatted = self.format_message(content)
             _preview_key = (str(chat_id), str(message_id))

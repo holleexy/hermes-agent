@@ -32,6 +32,7 @@ class CatalogEntry:
     schema: Dict[str, Any]  # the full {"type":"function", "function": {...}} entry
     source: str  # "mcp" | "plugin" | "other"
     source_name: str  # toolset name, e.g. "mcp-github" or "kanban"
+    health: Optional[Dict[str, Any]] = None
     _tokens: List[str] = field(default_factory=list)  # pre-tokenized for BM25
 
 
@@ -101,6 +102,16 @@ def _classify_source(name: str) -> Tuple[str, str]:
 
 def build_catalog(tool_defs: List[Dict[str, Any]]) -> List[CatalogEntry]:
     """Build the deferred-tool catalog from the deferrable subset of tool-defs."""
+    health_by_name: Dict[str, Dict[str, Any]] = {}
+    try:
+        from tools.mcp_tool import get_mcp_tool_health
+        health_by_name = {
+            str(item.get("tool")): item
+            for item in get_mcp_tool_health()
+            if item.get("tool")
+        }
+    except Exception:
+        health_by_name = {}
     catalog: List[CatalogEntry] = []
     for td in tool_defs:
         fn = _fn(td)
@@ -112,7 +123,9 @@ def build_catalog(tool_defs: List[Dict[str, Any]]) -> List[CatalogEntry]:
         source_label = _listing_group_label(source_name) if source_name else ""
         catalog.append(CatalogEntry(
             name=name, description=fn.get("description", "") or "", schema=td, source=source,
-            source_name=source_name, _tokens=_tokenize(_entry_search_text(td, source_label))))
+            source_name=source_name,
+            health=health_by_name.get(name) if source == "mcp" else None,
+            _tokens=_tokenize(_entry_search_text(td, source_label))))
     return catalog
 
 

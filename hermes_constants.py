@@ -772,7 +772,16 @@ def display_hermes_home() -> str:
 
 
 def secure_parent_dir(path: Path) -> None:
-    """Chmod ``0o700`` on *path*'s parent, refusing ``/`` and top-level dirs (misresolved HERMES_HOME)."""
+    """Chmod the parent directory of *path* to a safe mode, but only if safe.
+
+    Mode defaults to ``0o700``.  When the ``HERMES_HOME_MODE`` env var is set
+    (consistent with :func:`hermes_cli.config._secure_dir`), parse it as octal
+    and use that instead so deployments that need group-readable HERMES_HOME
+    (e.g. CI runners in owner's group) can keep a consistent mode across the
+    full chmod surface.
+
+    Refuses ``/`` and top-level dirs (misresolved HERMES_HOME).
+    """
     parent = path.parent.resolve()
     if parent == Path("/") or len(parent.parts) < 3:
         return
@@ -788,8 +797,13 @@ def secure_parent_dir(path: Path) -> None:
             "normally stored under the hermes home directory instead.", parent, _INSTALL_ROOT,
         )
         return
+    mode_str = os.environ.get("HERMES_HOME_MODE", "").strip()
+    try:
+        mode = int(mode_str, 8) if mode_str else 0o700
+    except ValueError:
+        mode = 0o700
     with contextlib.suppress(OSError):
-        os.chmod(parent, 0o700)
+        os.chmod(parent, mode)
 
 
 def _norm_home_path(path: str | None) -> str:

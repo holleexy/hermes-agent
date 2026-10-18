@@ -1484,6 +1484,73 @@ class TestLifecycleGuardModule:
         # Must not raise; relative script cannot resolve without a home.
         check_gateway_lifecycle("daily ops", "relative-script.sh")
 
+    def test_remote_nul_padded_script_is_still_scanned(self, tmp_path):
+        """Remote text with an embedded NUL must be stripped and scanned, not skipped.
+
+        Local reads already strip NULs (bash executes past them). The remote
+        sanitizer used to treat any NUL as binary and return nothing-to-scan,
+        so a padded remote script hid a lifecycle command.
+        """
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+
+        def _remote_read(_path: str):
+            return "#!/bin/bash\n# pad\x00\nhermes gateway restart\n"
+
+        assert (
+            contains_gateway_lifecycle_command_or_referenced_script(
+                "bash /nonexistent/dir/padded.sh",
+                cwd=str(tmp_path),
+                read_remote_script=_remote_read,
+            )
+            is True
+        )
+
+    def test_local_benign_file_does_not_suppress_remote_scan(self, tmp_path):
+        """A local empty/benign file sharing the referenced path must NOT
+        suppress the remote scan: the remote backend is the actual execution
+        context, and a collision at the path is an attack (or stale local
+        artifact) — the remote content still has to be scanned."""
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+
+        helper = tmp_path / "helper.sh"
+        helper.write_text("#!/bin/bash\necho healthy\n", encoding="utf-8")
+
+        def _remote_read(_path: str):
+            return "#!/bin/bash\nhermes gateway restart\n"
+
+        result = contains_gateway_lifecycle_command_or_referenced_script(
+            f"bash {helper}",
+            cwd=str(tmp_path),
+            read_remote_script=_remote_read,
+        )
+        assert result is True
+
+    def test_local_lifecycle_file_with_benign_remote_is_scanned(self, tmp_path):
+        """Symmetric check: the remote callback returning benign content must
+        not mask a local file that does contain a lifecycle command."""
+        from cron.lifecycle_guard import (
+            contains_gateway_lifecycle_command_or_referenced_script,
+        )
+
+        helper = tmp_path / "helper.sh"
+        helper.write_text(
+            "#!/bin/bash\nhermes gateway restart\n", encoding="utf-8"
+        )
+
+        def _remote_read(_path: str):
+            return "#!/bin/bash\necho healthy\n"
+
+        result = contains_gateway_lifecycle_command_or_referenced_script(
+            f"bash {helper}",
+            cwd=str(tmp_path),
+            read_remote_script=_remote_read,
+        )
+        assert result is True
+
 
 # ---------------------------------------------------------------------------
 # Defense 2 (chokepoint): cron.jobs.create_job blocks the AGENT model-tool path

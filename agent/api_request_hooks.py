@@ -9,6 +9,7 @@ import time
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from agent.usage_pricing import normalize_usage
 
@@ -145,9 +146,20 @@ class ApiRequestHooksMixin:
         # Raw provider SDK tool_call objects are handed to the sanitizer on purpose; `_hook_jsonable` must
         # keep normalising them (model_dump / __dict__ / dataclass) or subscribers get str() blobs.
         tool_calls = getattr(assistant_message, "tool_calls", None) or []
+        provider_path = None
+        if isinstance(getattr(self, "provider", None), str) and isinstance(getattr(self, "base_url", None), str):
+            try:
+                parsed_url = urlsplit(self.base_url)
+                safe_url = urlunsplit((parsed_url.scheme, parsed_url.netloc.rsplit("@", 1)[-1], parsed_url.path, "", ""))
+            except ValueError:
+                safe_url = ""
+            if safe_url:
+                provider_path = f"{self.provider}:{safe_url}"[:256]
         return self._sanitize_hook_payload(
             {
                 "model": getattr(response, "model", None),
+                "model_request_id": getattr(response, "_request_id", None),
+                "omniroute_provider_path": provider_path,
                 "finish_reason": finish_reason,
                 "assistant_message": {
                     "role": getattr(assistant_message, "role", "assistant"),

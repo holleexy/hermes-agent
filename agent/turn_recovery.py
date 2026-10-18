@@ -1397,11 +1397,30 @@ def route_classified_error(
         if classified.reason == FailoverReason.rate_limit else None
     )
     _is_transport_failure = classified.reason in _TRANSPORT_FAILURE_REASONS
+    # OmniRoute (etc.) heavy-admission 503s classify as overloaded but
+    # must not trip same-proxy model fallback — that multiplies load on
+    # the single heavy slot and floods Discord with switch notices.
+    _is_admission_capacity = bool(
+        (classified.error_context or {}).get("admission_capacity")
+    )
+    if _is_admission_capacity:
+        _is_transport_failure = False
     # Z.AI overload 429s classify `overloaded`, which `is_rate_limited` excludes. Detect
     # directly so the long backoff runs, and raise the ceiling to reach it.
     _is_zai_coding_overload = is_zai_coding_overload_error(base_url=str(base_url), model=model, error=api_error)
     if _is_zai_coding_overload:
         max_retries = max(max_retries, zai_coding_overload_retry_ceiling())
+    if _is_admission_capacity and not getattr(
+        _retry, "admission_status_emitted", False
+    ):
+        # One durable status line per turn; do not chain
+        # "Provider unreachable" + fallback switch spam.
+        agent._buffer_status(
+            "⏱️ The model gateway is at capacity for this request "
+            "(often a very large conversation). Waiting to retry — "
+            "not switching models on the same proxy."
+        )
+        _retry.admission_status_emitted = True
     _should_fallback = (
         (is_rate_limited and _wrapped_output_cap_budget is None)
         or (_is_transport_failure and retry_count >= 2)

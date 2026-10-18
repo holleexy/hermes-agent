@@ -67,7 +67,11 @@ def _ensure_croniter() -> bool:
 HERMES_DIR = get_hermes_home().resolve()
 # Default-profile fallback and compatibility surface for callers/tests. Cross-profile callers must
 # scope paths with use_cron_store() instead of mutating these process-wide.
-CRON_DIR = HERMES_DIR / "cron"
+_cron_dir_override = os.getenv("HERMES_CRON_DIR", "").strip()
+CRON_DIR = (
+    Path(_cron_dir_override).expanduser().resolve()
+    if _cron_dir_override else HERMES_DIR / "cron"
+)
 JOBS_FILE = CRON_DIR / "jobs.json"
 # Heartbeat: touched every ticker loop so `hermes cron status` can tell the ticker THREAD is alive,
 # not just the gateway PROCESS; success = last tick that completed WITHOUT raising.
